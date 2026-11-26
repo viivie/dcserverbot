@@ -151,11 +151,6 @@ def register_worship(tree: Any, discord: Any, app_commands: Any, context: Comman
                 [
                     f"比例：**{tribute_percent}%**",
                     f"扣除：**{receipt['tribute_amount']:,}** 芙帽幣",
-                    *(
-                        ["PvP 開啟加成：**×1.4**"]
-                        if float(receipt.get("pvp_chance_multiplier", 1.0)) > 1.0
-                        else []
-                    ),
                 ]
             ),
             inline=True,

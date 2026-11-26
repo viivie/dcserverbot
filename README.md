@@ -14,14 +14,12 @@ python bot.py gateway
 
 資料會存在 `data/database.db`。程式不再讀取舊的 JSON 資料檔。
 
-若要備份到 Google Drive，請把 OAuth Client JSON 放到
-`credentials/google_drives.json`（或用 `GOOGLE_DRIVE_OAUTH_CLIENT_FILE` 指定其他路徑），
-再執行一次 `python google_drive_auth.py` 完成瀏覽器授權。授權產生的
-`credentials/google_drive_token.json` 也要一起放到部署環境。
-接著在 `.env` 填入目標資料夾 ID `GOOGLE_DRIVE_FOLDER_ID`，以及可選的備份間隔
-`GOOGLE_DRIVE_BACKUP_INTERVAL`（秒）。OAuth 可以使用一般「我的雲端硬碟」資料夾，
-也可以使用 Shared Drive。
-機器人會定期以 SQLite snapshot 覆蓋 Drive 裡的 `database.db`。
+若要使用 Cloudflare R2 備份，請在 `.env` 設定 `R2_ENDPOINT_URL`、
+`R2_ACCESS_KEY_ID`、`R2_SECRET_ACCESS_KEY` 與 `R2_BUCKET`。Endpoint 格式為
+`https://<ACCOUNT_ID>.r2.cloudflarestorage.com`；R2 API Token 建議只授予指定 bucket 的
+Object Read & Write 權限。可選擇設定 `R2_BACKUP_INTERVAL`（秒）、
+`R2_BACKUP_RETENTION_COUNT`（歷史 snapshot 數量）與 `R2_BACKUP_PREFIX`。
+機器人會定期建立 SQLite snapshot，上傳一份 `latest/database.db`，並保留設定數量的歷史備份。
 
 ## 管理員 & 指令
 
@@ -63,20 +61,6 @@ python bot.py gateway
 
 `/worship [tribute_percent]` 的獻祭比例可填 1–10，省略時為 1%。會依目前芙帽幣餘額扣除該百分比，最低扣除 100 芙帽幣；10% 獻祭有 70% 機率、1% 有 7% 機率獲得 1–5 水晶，中間比例線性計算。每日膜拜以 UTC+8 每日 00:00 重置。
 
-PvP 指令使用 `/pvp 狀態` 查看目前狀態，卡片會顯示基準金額、損失上限、一般／強制冷卻剩餘時間，以及最近偷竊與被偷紀錄，並提供開啟與關閉按鈕；也可選填 `enabled` 直接切換（Discord 的 slash command 群組不能同時擁有沒有子命令的根指令，因此狀態操作放在 `狀態` 子命令）：
-
-PvP 基準金額是每次開啟 PvP 當下的芙帽幣，重新開啟時會重設；活躍期間只會依規則更新損失上限，不會改變基準金額。
-
-- `/pvp 攻擊`：攻擊一名已開啟 PvP 的玩家；目前攻擊次數固定為 1 次，之後可再擴充至 3 次。
-- `/pvp 列表`：查看目前伺服器中已開啟 PvP 的成員，包含目前芙帽幣、基準金額與剩餘可損失。
-- `/pvp 升級`：開啟 ATK、DEF、HP、百分比、暴擊率與爆傷的直接升級介面。
-- `/pvp 聖遺物`：每頁顯示 10 件聖遺物；選定單件後進入裝備／單次升級／批量升級／分解介面，批量升級會輸入升級次數，強化介面會列出完整主副詞條，升級完成後才顯示這次實際增加的副詞條。
-- `/pvp 秘境`：依玩家等級選擇秘境難度並取得聖遺物。
-
-PvP 的規則、升級數值、顏色等級與強化成本在 `commands/pvp/json/pvp_config.json`；秘境、套裝、主副詞條格式範例在 `commands/pvp/json/artifacts.json`。顏色等級為綠色 Lv.8、藍色 Lv.12、紫色 Lv.16、黃色 Lv.20，五個裝備位置為生之花、死之羽、時之沙、空之杯、理之冠。
-
-PvP 開啟期間，簽到獎勵與賭盤中獎 payout 會依經濟等級獲得額外倍率：Lv.1 為 ×1.50，Lv.30 為 ×3.00，中間等級線性增加；PvP 關閉、被強制關閉或賭盤退款時不套用。
-
 刪除訊息紀錄會保存最近 500 則，並依頻道查詢。Discord 只有在刪除事件發生時仍快取該訊息時，才能提供完整原文；超出訊息快取範圍的舊訊息可能無法被 &snipe 還原。
 
 ## 結構
@@ -88,8 +72,7 @@ config.py               環境變數與共用設定
 storage.py              SQLite 儲存
 discord_api.py          Discord REST 與頭像查詢
 gateway.py              Gateway 啟動與指令同步
+r2_backup.py            Cloudflare R2 SQLite 備份與歷史清理
 commands/__init__.py    指令註冊表
 commands/XXXXXXXXXXX.py 各種指令的文件，可能有複數指令會在同個文件
-commands/pvp/            PvP 指令、傷害計算、聖遺物與秘境
-commands/pvp/json/       PvP 規則、套裝、詞條與秘境的 JSON 設定
 ```

@@ -45,38 +45,39 @@ def first_environment_name(*names: str) -> str:
 class Config:
     bot_token: str
     data_file: str
-    google_drive_client_file: str
-    google_drive_token_file: str
-    google_drive_folder_id: str
-    google_drive_filename: str
-    google_drive_backup_interval: int
+    r2_endpoint_url: str
+    r2_access_key_id: str
+    r2_secret_access_key: str
+    r2_bucket: str
+    r2_backup_prefix: str
+    r2_backup_filename: str
+    r2_backup_interval: int
+    r2_backup_retention_count: int
 
     @classmethod
     def from_env(cls) -> "Config":
         load_dotenv(BOT_DIR / ".env")
         load_dotenv(ROOT / ".env")
-        client_file = Path(
-            os.getenv(
-                "GOOGLE_DRIVE_OAUTH_CLIENT_FILE",
-                str(BOT_DIR / "credentials" / "google_drives.json"),
-            ).strip()
-        )
         return cls(
             bot_token=first_environment_value("DISCORD_BOT_TOKEN", "DISCORD_TOKEN", "BOT_TOKEN", "TOKEN")
             .removeprefix("Bot ")
             .strip(),
             data_file=str(BOT_DIR / "data" / "database.db"),
-            google_drive_client_file=str(client_file),
-            google_drive_token_file=os.getenv(
-                "GOOGLE_DRIVE_OAUTH_TOKEN_FILE",
-                str(client_file.with_name("google_drive_token.json")),
-            ).strip(),
-            google_drive_folder_id=os.getenv("GOOGLE_DRIVE_FOLDER_ID", "").strip(),
-            google_drive_filename=os.getenv("GOOGLE_DRIVE_FILENAME", "database.db").strip()
+            r2_endpoint_url=os.getenv("R2_ENDPOINT_URL", "").strip(),
+            r2_access_key_id=os.getenv("R2_ACCESS_KEY_ID", "").strip(),
+            r2_secret_access_key=os.getenv("R2_SECRET_ACCESS_KEY", "").strip(),
+            r2_bucket=os.getenv("R2_BUCKET", "").strip(),
+            r2_backup_prefix=os.getenv("R2_BACKUP_PREFIX", "fumao-bot").strip()
+            or "fumao-bot",
+            r2_backup_filename=os.getenv("R2_BACKUP_FILENAME", "database.db").strip()
             or "database.db",
-            google_drive_backup_interval=_positive_int(
-                os.getenv("GOOGLE_DRIVE_BACKUP_INTERVAL", "3600"),
+            r2_backup_interval=_positive_int(
+                os.getenv("R2_BACKUP_INTERVAL", "3600"),
                 default=3600,
+            ),
+            r2_backup_retention_count=_positive_int(
+                os.getenv("R2_BACKUP_RETENTION_COUNT", "7"),
+                default=7,
             ),
         )
 

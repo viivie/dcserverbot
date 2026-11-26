@@ -333,9 +333,6 @@ def _checkin_sections(
         ]
     else:
         calculation_lines = [f"每日簽到倍率　　　{_multiplier(multiplier)}"]
-    pvp_multiplier = float(account.get("pvp_multiplier", 1.0))
-    if pvp_multiplier > 1.0:
-        calculation_lines.append(f"PvP 簽到加成　　　{_multiplier(pvp_multiplier)}")
 
     balance = (
         f"當前餘額：{_number(account['fumao_coins'])} {coin} 芙帽幣．"
@@ -399,10 +396,6 @@ def _quick_checkin_sections(
             f"獲得 **{_number(daily['base_reward'])}** {coin} 芙帽幣",
             f"每日簽到倍率　　　{_multiplier(float(daily['multiplier']))}",
         ]
-        if float(daily.get("pvp_multiplier", 1.0)) > 1.0:
-            daily_lines.append(
-                f"PvP 簽到加成　　　{_multiplier(float(daily['pvp_multiplier']))}"
-            )
         daily_lines.append(
             f"合計　　　　　　　**{_number(daily['reward'])}** {coin} 芙帽幣"
         )
@@ -424,10 +417,6 @@ def _quick_checkin_sections(
             f"累積 {accumulated} 小時獎勵{storage_note}　　×{accumulated}",
             f"每小時簽到倍率　　{_multiplier(float(hourly['multiplier']))}",
         ]
-        if float(hourly.get("pvp_multiplier", 1.0)) > 1.0:
-            hourly_lines.append(
-                f"PvP 簽到加成　　　{_multiplier(float(hourly['pvp_multiplier']))}"
-            )
         hourly_lines.append(
             f"合計　　　　　　　**{_number(hourly['reward'])}** {coin} 芙帽幣"
         )
@@ -594,7 +583,6 @@ class UpgradeView(discord.ui.View):
         self.user_id = user_id
         self.guild = guild
         self.checkin_embed = checkin_embed
-        self.pvp_spend_warning_shown = False
         self._set_upgrade_button()
 
     def _set_upgrade_button(self) -> None:
@@ -603,9 +591,9 @@ class UpgradeView(discord.ui.View):
         button.callback = self._show_confirmation
         self.add_item(button)
 
-    def _set_confirmation_buttons(self, confirm_label: str = "確認升級") -> None:
+    def _set_confirmation_buttons(self) -> None:
         self.clear_items()
-        confirm_button = discord.ui.Button(label=confirm_label, style=discord.ButtonStyle.success)
+        confirm_button = discord.ui.Button(label="確認升級", style=discord.ButtonStyle.success)
         cancel_button = discord.ui.Button(label="取消", style=discord.ButtonStyle.secondary)
         confirm_button.callback = self._confirm_upgrade
         cancel_button.callback = self._cancel_upgrade
@@ -671,7 +659,6 @@ class UpgradeView(discord.ui.View):
         account = await asyncio.to_thread(self.context.store.economy_account, str(self.user_id))
         target = next_level(account)
         if target is None:
-            self.pvp_spend_warning_shown = False
             self._set_upgrade_button()
             try:
                 await interaction.edit_original_response(
@@ -683,29 +670,6 @@ class UpgradeView(discord.ui.View):
             except discord.NotFound:
                 pass
             return
-
-        if not self.pvp_spend_warning_shown:
-            preview = await asyncio.to_thread(
-                self.context.store.pvp_spending_preview,
-                str(self.user_id),
-                int(target.coin_cost),
-            )
-            if preview.get("will_force_close"):
-                self.pvp_spend_warning_shown = True
-                self._set_confirmation_buttons("確認花費")
-                warning = _upgrade_embed(discord, account, interaction.guild, confirm=True)
-                warning.description = (warning.description or "") + (
-                    "\n\n⚠️ 這次升級花費後會低於 PvP 強制關閉門檻，"
-                    "PvP 將被關閉並進入 24 小時冷卻。\n"
-                    "請再次按下「確認花費」以繼續。"
-                )
-                try:
-                    await interaction.edit_original_response(
-                        view=v2_view_from_embed(warning, legacy_view=self)
-                    )
-                except discord.NotFound:
-                    pass
-                return
 
         result = await asyncio.to_thread(
             self.context.store.upgrade_economy,
@@ -731,7 +695,6 @@ class UpgradeView(discord.ui.View):
                 description="目前餘額不足，或這個升級已經被其他操作完成。",
                 color=0xE74C3C,
             )
-        self.pvp_spend_warning_shown = False
         self._set_upgrade_button()
         try:
             await interaction.edit_original_response(

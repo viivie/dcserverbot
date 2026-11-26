@@ -7,30 +7,17 @@ import random
 import sqlite3
 import threading
 import time
-from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
 from commands.worship import next_streak, taipei_today
 
 ECONOMY_LOG_RETENTION_MS = 3 * 24 * 60 * 60 * 1000
-PVP_CONFIG_PATH = Path(__file__).resolve().parent / "commands" / "pvp" / "json" / "pvp_config.json"
-
-
-@lru_cache(maxsize=1)
-def _pvp_economy_config() -> dict[str, Any]:
-    try:
-        value = json.loads(PVP_CONFIG_PATH.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return {
-            "cooldowns": {"forced_hours": 24},
-            "rules": {
-                "loss_cap_rate": 0.1,
-                "growth_threshold": 2.0,
-                "forced_close_threshold": 0.15,
-            },
-        }
-    return value if isinstance(value, dict) else {}
+LEGACY_COMBAT_TABLES = (
+    "pvp_profiles",
+    "pvp_artifacts",
+    "pvp_logs",
+)
 
 
 class WorshipStore:
@@ -285,6 +272,15 @@ class WorshipStore:
                     """
                 )
             connection.execute("DROP TABLE IF EXISTS targets")
+            self._drop_legacy_combat_tables(connection)
+
+    @staticmethod
+    def _drop_legacy_combat_tables(connection: sqlite3.Connection) -> None:
+        """Remove tables from the retired combat feature during startup."""
+        for table_name in LEGACY_COMBAT_TABLES:
+            connection.execute(f"DROP TABLE IF EXISTS {table_name}")
+        connection.execute("DROP INDEX IF EXISTS idx_pvp_artifacts_user")
+        connection.execute("DROP INDEX IF EXISTS idx_pvp_logs_actor_time")
 
     def total(self) -> int:
         with self.lock, self._connect() as connection:
@@ -350,21 +346,7 @@ class WorshipStore:
                     "crystals_reward": 0,
                 }
 
-            # PvP members receive a worship manifestation chance bonus. Check
-            # the state before the tribute is deducted, so the bonus applies
-            # to the worship that was performed while PvP was enabled even if
-            # the deduction subsequently forces PvP to close.
-            pvp_enabled = False
-            try:
-                pvp_row = connection.execute(
-                    "SELECT enabled FROM pvp_profiles WHERE user_id = ?",
-                    (user_id,),
-                ).fetchone()
-                pvp_enabled = bool(pvp_row and pvp_row[0])
-            except sqlite3.OperationalError:
-                # PvP tables are created during command registration.
-                pass
-            crystal_chance = tribute_percent * 0.07 * (1.4 if pvp_enabled else 1.0)
+            crystal_chance = tribute_percent * 0.07
             crystals_reward = random.randint(1, 5) if random.random() < min(1.0, crystal_chance) else 0
             connection.execute(
                 """
@@ -380,7 +362,6 @@ class WorshipStore:
                 "UPDATE economy_accounts SET fumao_coins = fumao_coins - ?, crystals = crystals + ? WHERE user_id = ?",
                 (tribute_amount, crystals_reward, user_id),
             )
-            self._refresh_pvp_state(connection, user_id, int(time.time() * 1000))
             self._record_economy_currency_change(
                 connection,
                 user_id,
@@ -410,7 +391,6 @@ class WorshipStore:
                 "tribute_percent": tribute_percent,
                 "tribute_amount": tribute_amount,
                 "crystals_reward": crystals_reward,
-                "pvp_chance_multiplier": 1.4 if pvp_enabled else 1.0,
             }
 
     @staticmethod
@@ -517,105 +497,6 @@ class WorshipStore:
                 for row in rows
             ]
 
-    @staticmethod
-    def _refresh_pvp_state(
-        connection: sqlite3.Connection,
-        user_id: str,
-        now_ms: int,
-    ) -> bool:
-        """Refresh PvP thresholds after an economy balance change."""
-        try:
-            profile = connection.execute(
-                """
-                SELECT enabled, baseline_coins, loss_cap
-                FROM pvp_profiles WHERE user_id = ?
-                """, (str(user_id),),
-            ).fetchone()
-            account = connection.execute(
-                "SELECT fumao_coins FROM economy_accounts WHERE user_id = ?",
-                (str(user_id),),
-            ).fetchone()
-        except sqlite3.OperationalError:
-            # The PvP command module creates this table during command registration.
-            return False
-        if profile is None or not bool(profile[0]) or account is None:
-            return False
-        pvp_config = _pvp_economy_config()
-        rules = pvp_config.get("rules", {})
-        coins = int(account[0])
-        baseline = int(profile[1])
-        if baseline > 0 and coins < baseline * float(rules.get("forced_close_threshold", 0.15)):
-            forced_hours = float(pvp_config.get("cooldowns", {}).get("forced_hours", 24))
-            connection.execute(
-                "UPDATE pvp_profiles SET enabled = 0, forced_cooldown_until = ?, updated_at = ? WHERE user_id = ?",
-                (int(now_ms) + int(forced_hours * 60 * 60 * 1000), int(now_ms), str(user_id)),
-            )
-            return False
-        if baseline > 0 and coins > baseline * float(rules.get("growth_threshold", 2.0)):
-            new_cap = max(
-                int(profile[2]),
-                max(1, int(coins * float(rules.get("loss_cap_rate", 0.1)))),
-            )
-            connection.execute(
-                "UPDATE pvp_profiles SET loss_cap = ?, updated_at = ? WHERE user_id = ?",
-                (new_cap, int(now_ms), str(user_id)),
-            )
-        return True
-
-    def pvp_spending_preview(
-        self,
-        user_id: str,
-        amount: int,
-        now_ms: int | None = None,
-    ) -> dict[str, Any]:
-        """Preview whether an economy spend would force-close the user's PvP."""
-        now = int(time.time() * 1000) if now_ms is None else int(now_ms)
-        with self.lock, self._connect() as connection:
-            try:
-                self._refresh_pvp_state(connection, str(user_id), now)
-                profile = connection.execute(
-                    "SELECT enabled, baseline_coins FROM pvp_profiles WHERE user_id = ?",
-                    (str(user_id),),
-                ).fetchone()
-                account = self._select_economy_account(connection, str(user_id))
-            except sqlite3.OperationalError:
-                return {
-                    "enabled": False,
-                    "current": int(amount),
-                    "spend": max(0, int(amount)),
-                    "after": 0,
-                    "threshold": 0.0,
-                    "will_force_close": False,
-                }
-            current = int(account["fumao_coins"])
-            spend = max(0, int(amount))
-            pvp_config = _pvp_economy_config()
-            threshold = float(profile[1]) * float(
-                pvp_config.get("rules", {}).get("forced_close_threshold", 0.15)
-            ) if profile is not None else 0.0
-            after = current - spend
-            return {
-                "enabled": bool(profile and profile[0]),
-                "current": current,
-                "spend": spend,
-                "after": after,
-                "threshold": threshold,
-                "will_force_close": bool(profile and profile[0] and after < threshold),
-            }
-
-    @staticmethod
-    def _pvp_bonus_multiplier(
-        connection: sqlite3.Connection,
-        user_id: str,
-        level: int,
-        now_ms: int,
-    ) -> float:
-        """Return the PvP reward bonus after refreshing PvP thresholds."""
-        if not WorshipStore._refresh_pvp_state(connection, user_id, now_ms):
-            return 1.0
-        bounded_level = max(1, min(int(level), 30))
-        return 1.5 + (bounded_level - 1) * (1.5 / 29)
-
     def claim_daily(
         self,
         user_id: str,
@@ -633,10 +514,7 @@ class WorshipStore:
                 account["reward"] = 0
                 return account
 
-            pvp_multiplier = self._pvp_bonus_multiplier(
-                connection, str(user_id), int(account["level"]), now_ms
-            )
-            reward = int(round(base_reward * random_multiplier * multiplier * pvp_multiplier))
+            reward = int(round(base_reward * random_multiplier * multiplier))
             connection.execute(
                 """
                 UPDATE economy_accounts
@@ -645,7 +523,6 @@ class WorshipStore:
                 """,
                 (reward, day, str(user_id)),
             )
-            self._refresh_pvp_state(connection, str(user_id), now_ms)
             self._record_economy_currency_change(
                 connection,
                 str(user_id),
@@ -660,7 +537,6 @@ class WorshipStore:
             account["base_reward"] = base_reward
             account["random_multiplier"] = random_multiplier
             account["multiplier"] = multiplier
-            account["pvp_multiplier"] = pvp_multiplier
             return account
 
     def claim_hourly(
@@ -695,10 +571,7 @@ class WorshipStore:
                 return account
 
             accumulated_hours = min(accumulated_hours, max(1, int(saved_hours)))
-            pvp_multiplier = self._pvp_bonus_multiplier(
-                connection, str(user_id), int(account["level"]), now_ms
-            )
-            reward = int(round(base_reward * accumulated_hours * multiplier * pvp_multiplier))
+            reward = int(round(base_reward * accumulated_hours * multiplier))
             connection.execute(
                 """
                 UPDATE economy_accounts
@@ -707,7 +580,6 @@ class WorshipStore:
                 """,
                 (reward, current_hour_start, str(user_id)),
             )
-            self._refresh_pvp_state(connection, str(user_id), now_ms)
             self._record_economy_currency_change(
                 connection,
                 str(user_id),
@@ -721,7 +593,6 @@ class WorshipStore:
             account["reward"] = reward
             account["base_reward"] = base_reward
             account["multiplier"] = multiplier
-            account["pvp_multiplier"] = pvp_multiplier
             account["accumulated_hours"] = accumulated_hours
             return account
 
@@ -758,7 +629,6 @@ class WorshipStore:
                 """,
                 (int(coin_cost), int(crystal_cost), int(target_level), str(user_id)),
             )
-            self._refresh_pvp_state(connection, str(user_id), now_ms)
             self._record_economy_currency_change(
                 connection,
                 str(user_id),
@@ -808,8 +678,6 @@ class WorshipStore:
                 f"UPDATE economy_accounts SET {column} = {column} + ? WHERE user_id = ?",
                 (actual, str(user_id)),
             )
-            if currency == "fumao_coins":
-                self._refresh_pvp_state(connection, str(user_id), now_ms)
             self._record_economy_currency_change(
                 connection,
                 str(user_id),
@@ -860,8 +728,6 @@ class WorshipStore:
                     f"UPDATE economy_accounts SET {column} = {column} + ? WHERE user_id = ?",
                     (actual, user_id),
                 )
-                if currency == "fumao_coins":
-                    self._refresh_pvp_state(connection, user_id, now_ms)
                 self._record_economy_currency_change(
                     connection, user_id, currency, actual, source, now_ms
                 )
@@ -1150,7 +1016,6 @@ class WorshipStore:
                 f"UPDATE economy_accounts SET {currency_column} = {currency_column} - ? WHERE user_id = ?",
                 (int(amount), str(user_id)),
             )
-            self._refresh_pvp_state(connection, str(user_id), int(now_ms))
             self._record_economy_currency_change(
                 connection,
                 str(user_id),
@@ -1319,12 +1184,6 @@ class WorshipStore:
                     )
                 elif str(option_name) in winning_odds:
                     payout = int(round(amount * winning_odds[str(option_name)]))
-                    if entry_currency == "fumao_coins":
-                        account = self._select_economy_account(connection, str(user_id))
-                        pvp_multiplier = self._pvp_bonus_multiplier(
-                            connection, str(user_id), int(account["level"]), int(now_ms)
-                        )
-                        payout = int(round(payout * pvp_multiplier))
                     paid += payout
                     winners += 1
                     paid_by_currency[entry_currency] = (
@@ -1351,9 +1210,6 @@ class WorshipStore:
                         source,
                         int(now_ms),
                     )
-                    if entry_currency == "fumao_coins":
-                        self._refresh_pvp_state(connection, str(user_id), int(now_ms))
-
             connection.execute(
                 "UPDATE bets SET resolved_outcome = ? WHERE message_id = ?",
                 (normalized, str(message_id)),
@@ -1397,7 +1253,6 @@ class WorshipStore:
                 "UPDATE economy_accounts SET fumao_coins = fumao_coins + ? WHERE user_id = ?",
                 (actual, str(user_id)),
             )
-            self._refresh_pvp_state(connection, str(user_id), now_ms)
             self._record_economy_currency_change(
                 connection,
                 str(user_id),
@@ -1446,8 +1301,6 @@ class WorshipStore:
                 "UPDATE economy_accounts SET fumao_coins = fumao_coins + ? WHERE user_id = ?",
                 (received, str(recipient_id)),
             )
-            self._refresh_pvp_state(connection, str(sender_id), now_ms)
-            self._refresh_pvp_state(connection, str(recipient_id), now_ms)
             self._record_economy_currency_change(
                 connection, str(sender_id), "fumao_coins", -total,
                 f"轉帳給 {recipient_id}（手續費 {fee}）", now_ms,
@@ -1559,44 +1412,6 @@ class WorshipStore:
                 "DELETE FROM prefix_command_permissions WHERE user_id = ?",
                 (str(user_id),),
             )
-
-    def clear_pvp_cooldowns(
-        self,
-        user_ids: list[str] | set[str] | None = None,
-        now_ms: int | None = None,
-    ) -> int:
-        """Clear PvP toggle and forced cooldowns for the selected profiles."""
-        now = int(time.time() * 1000) if now_ms is None else int(now_ms)
-        with self.lock, self._connect() as connection:
-            if user_ids is None:
-                cursor = connection.execute(
-                    """
-                    UPDATE pvp_profiles
-                    SET toggle_cooldown_until = 0,
-                        forced_cooldown_until = 0,
-                        updated_at = ?
-                    WHERE toggle_cooldown_until > 0
-                       OR forced_cooldown_until > 0
-                    """,
-                    (now,),
-                )
-            else:
-                ids = list(dict.fromkeys(str(user_id) for user_id in user_ids))
-                if not ids:
-                    return 0
-                placeholders = ", ".join("?" for _ in ids)
-                cursor = connection.execute(
-                    f"""
-                    UPDATE pvp_profiles
-                    SET toggle_cooldown_until = 0,
-                        forced_cooldown_until = 0,
-                        updated_at = ?
-                    WHERE user_id IN ({placeholders})
-                      AND (toggle_cooldown_until > 0 OR forced_cooldown_until > 0)
-                    """,
-                    (now, *ids),
-                )
-            return max(0, int(cursor.rowcount))
 
     def has_prefix_command(self, user_id: str, command: str) -> bool:
         with self.lock, self._connect() as connection:
