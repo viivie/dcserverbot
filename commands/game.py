@@ -47,6 +47,14 @@ def register_game(
             )
             return
 
+        # Dice settlement touches SQLite before the response is rendered.  A
+        # slash interaction must be acknowledged within Discord's short
+        # response window, so acknowledge it before doing any work.
+        try:
+            await interaction.response.defer()
+        except (discord.NotFound, discord.InteractionResponded):
+            return
+
         player_dice = _roll_dice()
         dealer_dice = _roll_dice()
         result = await asyncio.to_thread(
@@ -58,10 +66,15 @@ def register_game(
         )
         if not result["accepted"]:
             coin = CURRENCY_EMOJIS["FumaoCoin"]
-            await interaction.response.send_message(
-                f"芙帽幣不足：需要 **{amount:,}** {coin}，目前只有 **{result['fumao_coins']:,}** {coin}。",
-                ephemeral=True,
-            )
+            try:
+                await interaction.edit_original_response(
+                    content=(
+                        f"芙帽幣不足：需要 **{amount:,}** {coin}，"
+                        f"目前只有 **{result['fumao_coins']:,}** {coin}。"
+                    )
+                )
+            except discord.NotFound:
+                pass
             return
 
         outcome = result["outcome"]
@@ -93,9 +106,12 @@ def register_game(
             + f"\n\n{description}",
             color=color,
         )
-        await interaction.response.send_message(
-            embed=embed,
-            allowed_mentions=discord_module.AllowedMentions.none(),
-        )
+        try:
+            await interaction.edit_original_response(
+                embed=embed,
+                allowed_mentions=discord_module.AllowedMentions.none(),
+            )
+        except discord.NotFound:
+            pass
 
     tree.add_command(game)

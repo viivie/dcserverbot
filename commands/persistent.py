@@ -105,10 +105,14 @@ class PersistentInteractionView(discord.ui.View):
         from commands.economy import UpgradeView, _balance_line, _multiplier, _upgrade_embed
         from commands.economy import can_upgrade, level_data, next_level
 
-        user_id = str(interaction.user.id)
-        account = await asyncio.to_thread(self.store.economy_account, user_id)
-
         if action == "upgrade":
+            if not interaction.response.is_done():
+                try:
+                    await interaction.response.defer(ephemeral=True)
+                except (discord.NotFound, discord.InteractionResponded):
+                    return
+            user_id = str(interaction.user.id)
+            account = await asyncio.to_thread(self.store.economy_account, user_id)
             context = SimpleNamespace(store=self.store)
             view = UpgradeView(context, interaction.user.id, interaction.guild, None)
             if can_upgrade(account):
@@ -116,29 +120,45 @@ class PersistentInteractionView(discord.ui.View):
                 embed = _upgrade_embed(discord, account, interaction.guild, confirm=True)
             else:
                 embed = _upgrade_embed(discord, account, interaction.guild, confirm=False)
-            await interaction.response.send_message(
-                view=v2_view_from_embed(embed, legacy_view=view),
-                ephemeral=True,
-            )
+            try:
+                await interaction.edit_original_response(
+                    view=v2_view_from_embed(embed, legacy_view=view)
+                )
+            except (discord.NotFound, discord.HTTPException):
+                pass
             return
 
         if action == "cancel":
-            await interaction.response.edit_message(
-                view=v2_view_from_embed(
-                    discord.Embed(
-                        title="已取消升級",
-                        description="這次沒有扣除任何資源。",
-                        color=0x95A5A6,
-                    )
+            card_view = v2_view_from_embed(
+                discord.Embed(
+                    title="已取消升級",
+                    description="這次沒有扣除任何資源。",
+                    color=0x95A5A6,
                 )
             )
+            try:
+                if interaction.response.is_done():
+                    await interaction.edit_original_response(view=card_view)
+                else:
+                    await interaction.response.edit_message(view=card_view)
+            except (discord.NotFound, discord.HTTPException):
+                pass
             return
 
         if action != "confirm":
-            await interaction.response.send_message("找不到這個升級按鈕。", ephemeral=True)
+            if interaction.response.is_done():
+                await interaction.followup.send("找不到這個升級按鈕。", ephemeral=True)
+            else:
+                await interaction.response.send_message("找不到這個升級按鈕。", ephemeral=True)
             return
 
-        await interaction.response.defer()
+        if not interaction.response.is_done():
+            try:
+                await interaction.response.defer()
+            except (discord.NotFound, discord.InteractionResponded):
+                return
+        user_id = str(interaction.user.id)
+        account = await asyncio.to_thread(self.store.economy_account, user_id)
         target = next_level(account)
         if target is None:
             embed = discord.Embed(title="已達最高等級", color=0xE7A0B4)
@@ -168,7 +188,10 @@ class PersistentInteractionView(discord.ui.View):
                     description="目前餘額不足，或這個升級已經被其他操作完成。",
                     color=0xE74C3C,
                 )
-        await interaction.edit_original_response(view=v2_view_from_embed(embed))
+        try:
+            await interaction.edit_original_response(view=v2_view_from_embed(embed))
+        except (discord.NotFound, discord.HTTPException):
+            pass
 
     async def _resolve_master(
         self,

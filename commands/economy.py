@@ -498,6 +498,15 @@ class CheckinLayoutView(discord.ui.LayoutView):
         self.add_item(container)
 
     async def _show_upgrade(self, interaction: discord.Interaction) -> None:
+        # A database lookup can occasionally take long enough to exceed
+        # Discord's initial response window.  Defer first, then edit the
+        # private original response after the account is loaded.
+        if not interaction.response.is_done():
+            try:
+                await interaction.response.defer(ephemeral=True)
+            except (discord.NotFound, discord.InteractionResponded):
+                return
+
         account = await asyncio.to_thread(
             self.context.store.economy_account,
             str(interaction.user.id),
@@ -510,14 +519,13 @@ class CheckinLayoutView(discord.ui.LayoutView):
                 None,
             )
             try:
-                await interaction.response.send_message(
+                await interaction.edit_original_response(
                     view=v2_view_from_embed(
                         _upgrade_embed(discord, account, interaction.guild, confirm=False),
                         legacy_view=private_view,
-                    ),
-                    ephemeral=True,
+                    )
                 )
-            except discord.NotFound:
+            except (discord.NotFound, discord.HTTPException):
                 pass
             return
 
@@ -529,14 +537,13 @@ class CheckinLayoutView(discord.ui.LayoutView):
         )
         private_view._set_confirmation_buttons()
         try:
-            await interaction.response.send_message(
+            await interaction.edit_original_response(
                 view=v2_view_from_embed(
                     _upgrade_embed(discord, account, interaction.guild, confirm=True),
                     legacy_view=private_view,
-                ),
-                ephemeral=True,
+                )
             )
-        except discord.NotFound:
+        except (discord.NotFound, discord.HTTPException):
             pass
 
 
