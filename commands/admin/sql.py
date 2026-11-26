@@ -14,7 +14,8 @@ from components_v2 import v2_view_from_embed
 
 class SqlConfirmView(discord.ui.View):
     def __init__(self, requester_id: int, store: Any, statement: str) -> None:
-        super().__init__(timeout=60)
+        # SQL confirmation cards remain available until confirmed or cancelled.
+        super().__init__(timeout=None)
         self.requester_id = requester_id
         self.store = store
         self.statement = statement

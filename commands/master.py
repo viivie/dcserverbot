@@ -43,19 +43,16 @@ class WorshipView(discord.ui.View):
         guild_id: str,
         timeout_seconds: int,
     ):
-        super().__init__(timeout=timeout_seconds)
+        # ``timeout_seconds`` is retained in the command signature for
+        # backwards compatibility.  Interaction cards are now persistent.
+        super().__init__(timeout=None)
 
         self.actor = actor
         self.target = target
         self.store = store
         self.guild_id = guild_id
-        self.expires_at = time.monotonic() + timeout_seconds
         self.message: discord.Message | None = None
         self.resolved = False
-
-    @property
-    def expired(self) -> bool:
-        return time.monotonic() >= self.expires_at
 
     async def _reply_to_request(self, content: str) -> None:
         if self.message is None:
@@ -71,31 +68,7 @@ class WorshipView(discord.ui.View):
             ),
         )
 
-    async def on_timeout(self) -> None:
-        if self.resolved:
-            return
-
-        self.resolved = True
-        if self.message is not None:
-            await asyncio.to_thread(
-                self.store.resolve_interaction_card,
-                str(self.message.id),
-            )
-        await self._reply_to_request(
-            f"{self.target.mention}錯過了一個認主請求QwQ"
-        )
-
     async def _resolve(self, button_number: int) -> str:
-        if self.expired:
-            self.resolved = True
-            if self.message is not None:
-                await asyncio.to_thread(
-                    self.store.resolve_interaction_card,
-                    str(self.message.id),
-                )
-            self.stop()
-            return f"{self.target.mention}錯過了一個認主請求QwQ"
-
         if button_number == 1:
             content = await self._accept()
         elif button_number == 2:
@@ -181,12 +154,13 @@ class ReleaseView(discord.ui.View):
         guild_id: str,
         timeout_seconds: int,
     ):
-        super().__init__(timeout=timeout_seconds)
+        # ``timeout_seconds`` is retained in the command signature for
+        # backwards compatibility.  Interaction cards are now persistent.
+        super().__init__(timeout=None)
         self.actor = actor
         self.target = target
         self.store = store
         self.guild_id = guild_id
-        self.expires_at = time.monotonic() + timeout_seconds
         self.message: discord.Message | None = None
         self.resolved = False
 
@@ -204,16 +178,6 @@ class ReleaseView(discord.ui.View):
         )
 
     async def _resolve(self, button_number: int) -> str:
-        if time.monotonic() >= self.expires_at:
-            self.resolved = True
-            if self.message is not None:
-                await asyncio.to_thread(
-                    self.store.resolve_interaction_card,
-                    str(self.message.id),
-                )
-            self.stop()
-            return "這個解除契約申請已經過期了。"
-
         if button_number == 1:
             removed = await asyncio.to_thread(
                 self.store.remove_master,
@@ -246,16 +210,6 @@ class ReleaseView(discord.ui.View):
             )
         self.stop()
         return content
-
-    async def on_timeout(self) -> None:
-        if not self.resolved:
-            self.resolved = True
-            if self.message is not None:
-                await asyncio.to_thread(
-                    self.store.resolve_interaction_card,
-                    str(self.message.id),
-                )
-            await self._reply_to_request("這個解除契約申請已經過期了。")
 
     @discord.ui.button(
         label="同意解除",
@@ -312,7 +266,7 @@ def register_master(
     @app_commands.guild_only()
     @app_commands.describe(
         target="想認作主人的成員",
-        timeout="認主請求有效時間（秒，預設 300 秒）",
+        timeout="相容性參數；按鈕現在永久有效",
     )
     async def master(
         interaction: Any,
@@ -379,7 +333,9 @@ def register_master(
             str(target.id),
             actor_id=str(actor.id),
             created_at=int(time.time() * 1000),
-            expires_at=int(time.time() * 1000) + timeout * 1000,
+            # Keep the row recoverable forever.  ``resolved_at`` still makes
+            # the one-shot request safe against duplicate clicks.
+            expires_at=None,
         )
 
 
@@ -387,7 +343,7 @@ def register_master(
     @app_commands.guild_only()
     @app_commands.describe(
         target="想解除主奴契約的成員",
-        timeout="申請有效時間（秒，預設 300 秒）",
+        timeout="相容性參數；按鈕現在永久有效",
     )
     async def release_master(
         interaction: Any,
@@ -456,7 +412,7 @@ def register_master(
             str(target.id),
             actor_id=str(actor.id),
             created_at=int(time.time() * 1000),
-            expires_at=int(time.time() * 1000) + timeout * 1000,
+            expires_at=None,
         )
 
 

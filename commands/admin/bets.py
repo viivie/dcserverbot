@@ -345,7 +345,8 @@ class BetSetupView(discord.ui.View):
         template_id: int | None = None,
         start_immediately: bool | None = None,
     ) -> None:
-        super().__init__(timeout=300)
+        # The setup card must remain usable until the administrator acts on it.
+        super().__init__(timeout=None)
         self.store = store
         self.channel = channel
         self.guild_id = guild_id

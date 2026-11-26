@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-import time
+from types import SimpleNamespace
 from typing import Any
 
 import discord
@@ -24,6 +24,9 @@ class PersistentInteractionView(discord.ui.View):
             ("release:reject", "拒絕解除", discord.ButtonStyle.danger),
             ("role-grant:accept", "接受給予", discord.ButtonStyle.success),
             ("role-grant:reject", "拒絕", discord.ButtonStyle.danger),
+            ("economy:upgrade", "升級等級", discord.ButtonStyle.primary),
+            ("economy:confirm", "確認升級", discord.ButtonStyle.success),
+            ("economy:cancel", "取消", discord.ButtonStyle.secondary),
         )
         for custom_id, label, style in buttons:
             button = discord.ui.Button(label=label, style=style, custom_id=custom_id)
@@ -37,6 +40,11 @@ class PersistentInteractionView(discord.ui.View):
         return callback
 
     async def _handle(self, custom_id: str, interaction: discord.Interaction) -> None:
+        kind, action = custom_id.split(":", 1)
+        if kind == "economy":
+            await self._handle_economy(action, interaction)
+            return
+
         try:
             await interaction.response.defer()
         except discord.NotFound:
@@ -55,7 +63,6 @@ class PersistentInteractionView(discord.ui.View):
             )
             return
 
-        kind, action = custom_id.split(":", 1)
         if card["kind"] != kind:
             await interaction.followup.send("這個按鈕不屬於目前的互動。", ephemeral=True)
             return
@@ -63,19 +70,13 @@ class PersistentInteractionView(discord.ui.View):
             await interaction.followup.send("這不是給你的互動請求喔😡", ephemeral=True)
             return
 
-        now_ms = int(time.time() * 1000)
         if card["resolved_at"] is not None:
             await interaction.followup.send("這個互動請求已經處理過了。", ephemeral=True)
-            return
-        if card["expires_at"] is not None and now_ms >= int(card["expires_at"]):
-            await asyncio.to_thread(self.store.resolve_interaction_card, str(message.id), now_ms)
-            await self._edit_card(interaction, "互動已過期", "這個互動請求已經過期了。", 0x95A5A6)
             return
 
         claimed = await asyncio.to_thread(
             self.store.resolve_interaction_card,
             str(message.id),
-            now_ms,
         )
         if not claimed:
             await interaction.followup.send("這個互動請求已經處理過了。", ephemeral=True)
@@ -88,6 +89,86 @@ class PersistentInteractionView(discord.ui.View):
         else:
             result = await self._resolve_role_grant(card, action, interaction)
         await self._edit_card(interaction, *result)
+
+    async def _handle_economy(
+        self,
+        action: str,
+        interaction: discord.Interaction,
+    ) -> None:
+        """Handle upgrade buttons from check-in cards after a restart.
+
+        Check-in cards are public and do not need a per-message database row:
+        whoever presses the button receives an upgrade screen for their own
+        account.  The upgrade operation itself is still checked atomically by
+        the store.
+        """
+        from commands.economy import UpgradeView, _balance_line, _multiplier, _upgrade_embed
+        from commands.economy import can_upgrade, level_data, next_level
+
+        user_id = str(interaction.user.id)
+        account = await asyncio.to_thread(self.store.economy_account, user_id)
+
+        if action == "upgrade":
+            context = SimpleNamespace(store=self.store)
+            view = UpgradeView(context, interaction.user.id, interaction.guild, None)
+            if can_upgrade(account):
+                view._set_confirmation_buttons()
+                embed = _upgrade_embed(discord, account, interaction.guild, confirm=True)
+            else:
+                embed = _upgrade_embed(discord, account, interaction.guild, confirm=False)
+            await interaction.response.send_message(
+                view=v2_view_from_embed(embed, legacy_view=view),
+                ephemeral=True,
+            )
+            return
+
+        if action == "cancel":
+            await interaction.response.edit_message(
+                view=v2_view_from_embed(
+                    discord.Embed(
+                        title="已取消升級",
+                        description="這次沒有扣除任何資源。",
+                        color=0x95A5A6,
+                    )
+                )
+            )
+            return
+
+        if action != "confirm":
+            await interaction.response.send_message("找不到這個升級按鈕。", ephemeral=True)
+            return
+
+        await interaction.response.defer()
+        target = next_level(account)
+        if target is None:
+            embed = discord.Embed(title="已達最高等級", color=0xE7A0B4)
+        else:
+            result = await asyncio.to_thread(
+                self.store.upgrade_economy,
+                user_id,
+                target.level,
+                target.coin_cost,
+                target.crystal_cost,
+            )
+            if result.get("upgraded"):
+                previous = level_data(target.level - 1)
+                embed = discord.Embed(
+                    title=f"✅ 等級升級成功：Lv.{result['level']}",
+                    description=(
+                        f"保存小時數：{previous.saved_hours}h ➜ **{target.saved_hours}h**\n"
+                        f"每小時簽到倍率：{_multiplier(previous.hourly_multiplier)} ➜ **{_multiplier(target.hourly_multiplier)}**\n"
+                        f"每日簽到倍率：{_multiplier(previous.daily_multiplier)} ➜ **{_multiplier(target.daily_multiplier)}**\n\n"
+                        f"{_balance_line(result, interaction.guild)}"
+                    ),
+                    color=0x2ECC71,
+                )
+            else:
+                embed = discord.Embed(
+                    title="❌ 升級失敗",
+                    description="目前餘額不足，或這個升級已經被其他操作完成。",
+                    color=0xE74C3C,
+                )
+        await interaction.edit_original_response(view=v2_view_from_embed(embed))
 
     async def _resolve_master(
         self,

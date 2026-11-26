@@ -464,7 +464,7 @@ class CheckinLayoutView(discord.ui.LayoutView):
         *,
         show_upgrade_button: bool,
     ) -> None:
-        super().__init__(timeout=300)
+        super().__init__(timeout=None)
         self.context = context
 
         container = discord.ui.Container(accent_color=EMBED_COLOR)
@@ -489,6 +489,7 @@ class CheckinLayoutView(discord.ui.LayoutView):
             upgrade_button = discord.ui.Button(
                 label="升級等級",
                 style=discord.ButtonStyle.primary,
+                custom_id="economy:upgrade",
             )
             upgrade_button.callback = self._show_upgrade
             action_row.add_item(upgrade_button)
@@ -578,7 +579,7 @@ class UpgradeView(discord.ui.View):
         guild: discord.Guild | None,
         checkin_embed: Any,
     ) -> None:
-        super().__init__(timeout=300)
+        super().__init__(timeout=None)
         self.context = context
         self.user_id = user_id
         self.guild = guild
@@ -587,14 +588,26 @@ class UpgradeView(discord.ui.View):
 
     def _set_upgrade_button(self) -> None:
         self.clear_items()
-        button = discord.ui.Button(label="升級等級", style=discord.ButtonStyle.primary)
+        button = discord.ui.Button(
+            label="升級等級",
+            style=discord.ButtonStyle.primary,
+            custom_id="economy:upgrade",
+        )
         button.callback = self._show_confirmation
         self.add_item(button)
 
     def _set_confirmation_buttons(self) -> None:
         self.clear_items()
-        confirm_button = discord.ui.Button(label="確認升級", style=discord.ButtonStyle.success)
-        cancel_button = discord.ui.Button(label="取消", style=discord.ButtonStyle.secondary)
+        confirm_button = discord.ui.Button(
+            label="確認升級",
+            style=discord.ButtonStyle.success,
+            custom_id="economy:confirm",
+        )
+        cancel_button = discord.ui.Button(
+            label="取消",
+            style=discord.ButtonStyle.secondary,
+            custom_id="economy:cancel",
+        )
         confirm_button.callback = self._confirm_upgrade
         cancel_button.callback = self._cancel_upgrade
         self.add_item(confirm_button)

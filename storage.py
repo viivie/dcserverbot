@@ -1265,6 +1265,94 @@ class WorshipStore:
             account["changed"] = actual
             return account
 
+    def play_high_low_game(
+        self,
+        user_id: str,
+        wager: int,
+        player_total: int,
+        dealer_total: int,
+    ) -> dict[str, Any]:
+        """Settle one dice game atomically using FumaoCoin.
+
+        A win pays 2x the wager including the returned stake.  A tie returns
+        the stake, and a loss keeps the wager with the house.
+        """
+        wager = int(wager)
+        player_total = int(player_total)
+        dealer_total = int(dealer_total)
+        if wager < 1:
+            raise ValueError("下注金額必須大於 0")
+        if wager > 4_000_000_000_000_000_000:
+            raise ValueError("單次下注不可超過 4,000,000,000,000,000,000 芙帽幣")
+        if not 2 <= player_total <= 12 or not 2 <= dealer_total <= 12:
+            raise ValueError("骰子總點數必須介於 2 到 12 之間")
+
+        if player_total > dealer_total:
+            outcome = "win"
+            payout = wager * 2
+            net_change = wager
+            payout_source = "比大小獎金（含本金）"
+        elif player_total < dealer_total:
+            outcome = "loss"
+            payout = 0
+            net_change = -wager
+            payout_source = ""
+        else:
+            outcome = "tie"
+            payout = wager
+            net_change = 0
+            payout_source = "比大小平手退還"
+
+        with self.lock, self._connect() as connection:
+            now_ms = int(time.time() * 1000)
+            self._purge_economy_currency_logs(connection, now_ms)
+            account = self._select_economy_account(connection, str(user_id))
+            balance = int(account["fumao_coins"])
+            if balance < wager:
+                account["accepted"] = False
+                account["required"] = wager
+                return account
+
+            connection.execute(
+                """
+                UPDATE economy_accounts
+                SET fumao_coins = fumao_coins + ?
+                WHERE user_id = ?
+                """,
+                (net_change, str(user_id)),
+            )
+            self._record_economy_currency_change(
+                connection,
+                str(user_id),
+                "fumao_coins",
+                -wager,
+                "比大小下注",
+                now_ms,
+            )
+            if payout:
+                self._record_economy_currency_change(
+                    connection,
+                    str(user_id),
+                    "fumao_coins",
+                    payout,
+                    payout_source,
+                    now_ms,
+                )
+
+            account = self._select_economy_account(connection, str(user_id))
+            account.update(
+                {
+                    "accepted": True,
+                    "outcome": outcome,
+                    "wager": wager,
+                    "payout": payout,
+                    "net_change": net_change,
+                    "player_total": player_total,
+                    "dealer_total": dealer_total,
+                }
+            )
+            return account
+
     def transfer_fumao_coins(
         self,
         sender_id: str,

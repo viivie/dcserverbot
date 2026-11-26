@@ -32,7 +32,7 @@ class MoneyLogView(discord.ui.View):
         requester_id: str,
         page: int = 0,
     ) -> None:
-        super().__init__(timeout=300)
+        super().__init__(timeout=None)
         self.user_id = str(user_id)
         self.logs = logs
         self.requester_id = str(requester_id)

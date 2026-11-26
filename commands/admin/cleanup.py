@@ -11,7 +11,9 @@ from components_v2 import v2_view_from_embed
 
 class DeleteConfirmView(discord.ui.View):
     def __init__(self, requester_id: int, channel: Any, count: int) -> None:
-        super().__init__(timeout=60)
+        # Confirmation cards are persistent; completion/cancellation is tracked
+        # by ``resolved`` instead of a View timeout.
+        super().__init__(timeout=None)
         self.requester_id = requester_id
         self.channel = channel
         self.count = count

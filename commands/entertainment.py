@@ -94,7 +94,7 @@ def _match_embed(discord_module: Any, actor: Any, result: dict[str, Any]) -> Any
 def _registration_embed(discord_module: Any, view: "RegistrationView") -> Any:
     lines = [
         f"目前報名：**{len(view.registrants)}** 人",
-        f"剩餘時間：**{view.timeout_seconds} 秒**",
+        "報名按鈕永久有效，請使用 `&stop-bet` 手動結束報名。",
         "點擊下方按鈕填寫你不想打的位置。",
     ]
     if view.registrants:
@@ -108,7 +108,7 @@ def _registration_embed(discord_module: Any, view: "RegistrationView") -> Any:
         description="\n".join(lines),
         color=0x5865F2,
     )
-    embed.set_footer(text="時限結束後將隨機分配監管者與求生者位置")
+    embed.set_footer(text="手動結束後將隨機分配監管者與求生者位置")
     return embed
 
 
@@ -166,7 +166,9 @@ def _registration_result_embed(
 
 class RegistrationView(discord.ui.View):
     def __init__(self, timeout_seconds: int) -> None:
-        super().__init__(timeout=max(10, int(timeout_seconds)))
+        # The command's old duration argument is kept for compatibility and
+        # display, but the button itself no longer expires automatically.
+        super().__init__(timeout=None)
         self.timeout_seconds = max(10, int(timeout_seconds))
         self.registrants: dict[int, tuple[Any, str]] = {}
         self.message: Any = None
@@ -199,9 +201,6 @@ class RegistrationView(discord.ui.View):
             )
         except (discord.NotFound, discord.HTTPException):
             return
-
-    async def on_timeout(self) -> None:
-        await self.finish()
 
     async def finish(self) -> bool:
         if self.closed:
@@ -309,9 +308,9 @@ def register_entertainment(
             )
         )
 
-    @entertainment.command(name="報名", description="建立一場限時對局報名")
+    @entertainment.command(name="報名", description="建立一場可長期報名的對局")
     @app_commands.guild_only()
-    @app_commands.describe(timeout_seconds="報名持續秒數，預設 60 秒")
+    @app_commands.describe(timeout_seconds="相容性參數；報名按鈕現在永久有效")
     async def register_match(interaction: Any, timeout_seconds: int = 60) -> None:
         if not 10 <= timeout_seconds <= 3600:
             await interaction.response.send_message(

@@ -35,8 +35,10 @@ class V2CardView(discord.ui.LayoutView):
         content: str | None = None,
         legacy_view: discord.ui.View | None = None,
     ) -> None:
-        timeout = legacy_view.timeout if legacy_view is not None else 180.0
-        super().__init__(timeout=timeout)
+        # Components V2 cards must not inherit discord.py's default 180-second
+        # View timeout.  The legacy view is only used as a callback container;
+        # its business-state checks still decide whether an action is valid.
+        super().__init__(timeout=None)
         self.legacy_view = legacy_view
 
         container = discord.ui.Container(accent_color=_embed_color(embed))
