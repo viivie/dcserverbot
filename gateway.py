@@ -10,7 +10,7 @@ from commands.context import CommandContext
 from commands.persistent import register_persistent_handlers
 from config import Config
 from discord_api import DiscordApi
-from r2_backup import R2Backup
+from google_drive_backup import GoogleDriveBackup
 from storage import WorshipStore
 
 LOGGER = logging.getLogger("fumao-worship-bot")
@@ -27,7 +27,7 @@ def run_gateway(config: Config) -> None:
         raise RuntimeError("Gateway 模式需要安裝 discord.py：pip install -r requirements.txt") from exc
 
     store = WorshipStore(config.data_file)
-    backup = R2Backup(config)
+    backup = GoogleDriveBackup(config)
     context = CommandContext(config, store, DiscordApi(config, store))
     intents = discord.Intents.default()
     intents.message_content = True
@@ -62,25 +62,73 @@ def run_gateway(config: Config) -> None:
     client = GatewayClient()
     register_all(client.tree, discord, app_commands, context)
 
+    async def notify_backup_failure(error: Exception) -> None:
+        """Send the configured administrator a DM for each backup failure."""
+        admin_id = config.backup_admin_user_id
+        if not admin_id:
+            LOGGER.error("backup failed but BACKUP_ADMIN_USER_ID is empty: %s", error)
+            return
+        try:
+            admin = client.get_user(int(admin_id)) or await client.fetch_user(int(admin_id))
+            await admin.send(
+                "⚠️ Google Drive 資料庫備份失敗\n"
+                f"錯誤：{str(error)[:1500]}\n\n"
+                "若是 OAuth 授權失效，請重新執行 `python google_drive_auth.py`，"
+                "再重新啟動 Bot。"
+            )
+            LOGGER.warning("notified backup administrator %s", admin_id)
+        except Exception:
+            LOGGER.exception("could not DM backup administrator %s", admin_id)
+
+    async def handle_google_drive_token(message) -> bool:
+        """Accept a replacement OAuth token only through the admin's DM."""
+        if message.author.bot or message.guild is not None:
+            return False
+        if str(message.author.id) != config.backup_admin_user_id:
+            return False
+
+        token_attachments = [
+            attachment
+            for attachment in message.attachments
+            if attachment.filename.casefold() == "google_drive_token.json"
+        ]
+        if not token_attachments:
+            return False
+        if len(token_attachments) != 1:
+            await message.channel.send("❌ 請一次只附加一個 `google_drive_token.json`。")
+            return True
+
+        attachment = token_attachments[0]
+        if attachment.size > 1_048_576:
+            await message.channel.send("❌ token 檔案不可超過 1 MB。")
+            return True
+        try:
+            backup.install_token(await attachment.read())
+        except (ValueError, OSError, discord.HTTPException) as error:
+            await message.channel.send(f"❌ token 替換失敗：{str(error)[:500]}")
+            return True
+
+        await message.channel.send(
+            "✅ Google Drive OAuth token 已替換成功。"
+            "下次備份會直接使用新 token，不需要重啟 Bot。"
+        )
+        LOGGER.info("Google Drive OAuth token replaced through administrator DM")
+        return True
+
     @client.event
     async def on_ready() -> None:
         LOGGER.info("logged in as %s", client.user)
-        if not backup.configured and any(
-            (
-                config.r2_endpoint_url,
-                config.r2_access_key_id,
-                config.r2_secret_access_key,
-                config.r2_bucket,
-            )
+        if not backup.configured and (
+            backup.client_file.is_file() or backup.token_file.is_file()
         ):
             LOGGER.warning(
-                "R2 backup is disabled; configure R2_ENDPOINT_URL, R2_ACCESS_KEY_ID, "
-                "R2_SECRET_ACCESS_KEY, and R2_BUCKET"
+                "Google Drive backup is disabled; configure OAuth client JSON, token JSON, "
+                "and GOOGLE_DRIVE_FOLDER_ID"
             )
         if client.backup_task is None and backup.enabled:
             client.backup_task = asyncio.create_task(
-                backup.run_periodically(store.path),
-                name="r2-database-backup",
+                backup.run_periodically(store.path, on_error=notify_backup_failure),
+                name="google-drive-database-backup",
             )
         if client.commands_synced:
             return
@@ -124,6 +172,8 @@ def run_gateway(config: Config) -> None:
         from commands.economy import handle_quick_checkin
         from commands.admin import handle_admin_message
 
+        if await handle_google_drive_token(message):
+            return
         await handle_quick_checkin(message, context)
         await handle_admin_message(message, store)
 

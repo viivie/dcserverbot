@@ -13,6 +13,7 @@ from typing import Any
 from commands.worship import next_streak, taipei_today
 
 ECONOMY_LOG_RETENTION_MS = 3 * 24 * 60 * 60 * 1000
+SQLITE_INTEGER_MAX = 9_223_372_036_854_775_807
 LEGACY_COMBAT_TABLES = (
     "pvp_profiles",
     "pvp_artifacts",
@@ -1349,6 +1350,90 @@ class WorshipStore:
                     "net_change": net_change,
                     "player_total": player_total,
                     "dealer_total": dealer_total,
+                }
+            )
+            return account
+
+    def play_crystal_trial(
+        self,
+        user_id: str,
+        wager: int,
+        roll: int,
+    ) -> dict[str, Any]:
+        """Consume FumaoCoin for a risky chance to obtain crystals.
+
+        ``roll`` is an integer in [0, 99].  The caller supplies it so the
+        random result can be shown alongside the response while the wallet
+        mutation remains atomic in this method.
+        """
+        wager = int(wager)
+        roll = int(roll)
+        if wager < 100_000:
+            raise ValueError("水晶試煉最低需要投入 100,000 芙帽幣")
+        if not 0 <= roll <= 99:
+            raise ValueError("水晶試煉的隨機結果無效")
+
+        if roll < 65:
+            outcome = "failure"
+            crystals_reward = 0
+        elif roll < 90:
+            outcome = "success"
+            crystals_reward = max(1, wager // 100_000)
+        elif roll < 98:
+            outcome = "great_success"
+            crystals_reward = max(3, wager // 50_000)
+        else:
+            outcome = "miracle"
+            crystals_reward = max(10, wager // 10_000)
+
+        with self.lock, self._connect() as connection:
+            now_ms = int(time.time() * 1000)
+            self._purge_economy_currency_logs(connection, now_ms)
+            account = self._select_economy_account(connection, str(user_id))
+            balance = int(account["fumao_coins"])
+            if balance < wager:
+                account["accepted"] = False
+                account["required"] = wager
+                return account
+
+            if int(account["crystals"]) > SQLITE_INTEGER_MAX - crystals_reward:
+                raise ValueError("水晶餘額已達系統可儲存的數值上限")
+
+            connection.execute(
+                """
+                UPDATE economy_accounts
+                SET fumao_coins = fumao_coins - ?,
+                    crystals = crystals + ?
+                WHERE user_id = ?
+                """,
+                (wager, crystals_reward, str(user_id)),
+            )
+            self._record_economy_currency_change(
+                connection,
+                str(user_id),
+                "fumao_coins",
+                -wager,
+                "水晶試煉投入",
+                now_ms,
+            )
+            if crystals_reward:
+                self._record_economy_currency_change(
+                    connection,
+                    str(user_id),
+                    "crystals",
+                    crystals_reward,
+                    "水晶試煉獎勵",
+                    now_ms,
+                )
+
+            account = self._select_economy_account(connection, str(user_id))
+            account.update(
+                {
+                    "accepted": True,
+                    "outcome": outcome,
+                    "wager": wager,
+                    "roll": roll,
+                    "crystals_reward": crystals_reward,
                 }
             )
             return account

@@ -14,12 +14,14 @@ python bot.py gateway
 
 資料會存在 `data/database.db`。程式不再讀取舊的 JSON 資料檔。
 
-若要使用 Cloudflare R2 備份，請在 `.env` 設定 `R2_ENDPOINT_URL`、
-`R2_ACCESS_KEY_ID`、`R2_SECRET_ACCESS_KEY` 與 `R2_BUCKET`。Endpoint 格式為
-`https://<ACCOUNT_ID>.r2.cloudflarestorage.com`；R2 API Token 建議只授予指定 bucket 的
-Object Read & Write 權限。可選擇設定 `R2_BACKUP_INTERVAL`（秒）、
-`R2_BACKUP_RETENTION_COUNT`（歷史 snapshot 數量）與 `R2_BACKUP_PREFIX`。
-機器人會定期建立 SQLite snapshot，上傳一份 `latest/database.db`，並保留設定數量的歷史備份。
+若要使用 Google Drive OAuth 備份，請在 `.env` 設定
+`GOOGLE_DRIVE_FOLDER_ID`，並把 OAuth Desktop Client JSON 放在
+`credentials/google_drives.json`。接著執行 `python google_drive_auth.py` 完成授權，
+產生 `credentials/google_drive_token.json`。機器人會定期建立 SQLite snapshot，
+更新指定 Drive 資料夾內的 `database.db`。OAuth refresh 失敗或 Drive API 報錯時，
+會私訊 `BACKUP_ADMIN_USER_ID` 指定的 Discord 管理員。也可以由該管理員私訊機器人，
+附加檔名完全為 `google_drive_token.json` 的新 token；機器人會驗證後自動替換，
+不需要重新啟動。
 
 ## 管理員 & 指令
 
@@ -72,7 +74,8 @@ config.py               環境變數與共用設定
 storage.py              SQLite 儲存
 discord_api.py          Discord REST 與頭像查詢
 gateway.py              Gateway 啟動與指令同步
-r2_backup.py            Cloudflare R2 SQLite 備份與歷史清理
+google_drive_backup.py  Google Drive OAuth SQLite 備份
+google_drive_auth.py    Google Drive OAuth 授權工具
 commands/__init__.py    指令註冊表
 commands/XXXXXXXXXXX.py 各種指令的文件，可能有複數指令會在同個文件
 ```
