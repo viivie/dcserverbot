@@ -147,6 +147,14 @@ class WorshipStore:
                     PRIMARY KEY (user_id, command)
                 );
 
+                CREATE TABLE IF NOT EXISTS forced_nicknames (
+                    guild_id TEXT NOT NULL,
+                    user_id TEXT NOT NULL,
+                    nickname TEXT NOT NULL,
+                    updated_at INTEGER NOT NULL,
+                    PRIMARY KEY (guild_id, user_id)
+                );
+
                 CREATE TABLE IF NOT EXISTS deleted_messages (
                     message_id TEXT PRIMARY KEY,
                     guild_id TEXT NOT NULL,
@@ -1568,6 +1576,50 @@ class WorshipStore:
                 VALUES (?, ?, ?)
                 """,
                 (str(user_id), command.lower(), int(time.time() * 1000)),
+            )
+            return cursor.rowcount > 0
+
+    def set_forced_nickname(self, guild_id: str, user_id: str, nickname: str) -> None:
+        nickname = str(nickname).strip()
+        if not 1 <= len(nickname) <= 32:
+            raise ValueError("伺服器暱稱必須介於 1 到 32 個字元")
+        with self.lock, self._connect() as connection:
+            connection.execute(
+                """
+                INSERT INTO forced_nicknames(guild_id, user_id, nickname, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(guild_id, user_id) DO UPDATE SET
+                    nickname = excluded.nickname,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    str(guild_id),
+                    str(user_id),
+                    nickname,
+                    int(time.time() * 1000),
+                ),
+            )
+
+    def forced_nickname(self, guild_id: str, user_id: str) -> str | None:
+        with self.lock, self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT nickname
+                FROM forced_nicknames
+                WHERE guild_id = ? AND user_id = ?
+                """,
+                (str(guild_id), str(user_id)),
+            ).fetchone()
+        return str(row[0]) if row else None
+
+    def clear_forced_nickname(self, guild_id: str, user_id: str) -> bool:
+        with self.lock, self._connect() as connection:
+            cursor = connection.execute(
+                """
+                DELETE FROM forced_nicknames
+                WHERE guild_id = ? AND user_id = ?
+                """,
+                (str(guild_id), str(user_id)),
             )
             return cursor.rowcount > 0
 

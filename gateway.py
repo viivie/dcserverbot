@@ -31,6 +31,7 @@ def run_gateway(config: Config) -> None:
     context = CommandContext(config, store, DiscordApi(config, store))
     intents = discord.Intents.default()
     intents.message_content = True
+    intents.members = True
 
     class GatewayClient(discord.Client):
         def __init__(self) -> None:
@@ -145,6 +146,63 @@ def run_gateway(config: Config) -> None:
             except discord.HTTPException as error:
                 LOGGER.warning("could not sync slash commands to guild %s: %s", guild.id, error)
         client.commands_synced = True
+
+    @client.event
+    async def on_member_update(before, after) -> None:
+        if before.nick == after.nick:
+            return
+        forced_nickname = await asyncio.to_thread(
+            store.forced_nickname,
+            str(after.guild.id),
+            str(after.id),
+        )
+        if not forced_nickname or after.nick == forced_nickname:
+            return
+        try:
+            await after.edit(
+                nick=forced_nickname,
+                reason="Restore administrator-enforced nickname",
+            )
+        except discord.Forbidden:
+            LOGGER.warning(
+                "could not restore forced nickname for %s in guild %s: "
+                "missing Manage Nicknames permission or hierarchy",
+                after.id,
+                after.guild.id,
+            )
+        except discord.HTTPException:
+            LOGGER.exception(
+                "Discord API failed while restoring forced nickname for %s in guild %s",
+                after.id,
+                after.guild.id,
+            )
+
+    @client.event
+    async def on_member_join(member) -> None:
+        forced_nickname = await asyncio.to_thread(
+            store.forced_nickname,
+            str(member.guild.id),
+            str(member.id),
+        )
+        if not forced_nickname:
+            return
+        try:
+            await member.edit(
+                nick=forced_nickname,
+                reason="Restore administrator-enforced nickname after rejoin",
+            )
+        except discord.Forbidden:
+            LOGGER.warning(
+                "could not apply forced nickname for joining member %s in guild %s",
+                member.id,
+                member.guild.id,
+            )
+        except discord.HTTPException:
+            LOGGER.exception(
+                "Discord API failed while applying forced nickname for %s in guild %s",
+                member.id,
+                member.guild.id,
+            )
 
     @client.event
     async def on_message_delete(message) -> None:

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 import sqlite3
 from datetime import datetime, timedelta, timezone
@@ -34,7 +35,7 @@ USER_MENTION_PATTERN = re.compile(r"^<@!?(\d{17,20})>$")
 ROLE_MENTION_PATTERN = re.compile(r"^<@&(\d{17,20})>$")
 BUTTON_PATTERN = re.compile(r"^\s*(\d+)\s+(\d+)\s*$", re.IGNORECASE)
 GIVE_FORCE_WORDS = frozenset({"force", "forced", "強制", "直接"})
-PERMISSION_COMMANDS = frozenset({"say", "button", "snipe", "react", "delete", "give", "give_role", "id", "response", "create-bet", "ban-bet", "start-bet", "stop-bet", "resolve-bet", "log"})
+PERMISSION_COMMANDS = frozenset({"say", "button", "snipe", "react", "delete", "give", "give_role", "id", "response", "create-bet", "ban-bet", "start-bet", "stop-bet", "resolve-bet", "log", "nickname"})
 OWNER_ONLY_COMMANDS = frozenset({"admin", "grant", "revoke", "perms", "sql"})
 SNIPE_ALIASES = frozenset({"snipe", "deleted"})
 MONEY_LOG_ALIASES = frozenset({"log", "money-log", "moneylog"})
@@ -90,6 +91,10 @@ COMMAND_INFO = {
     "give_role": (
         "給予一個或多個身分組；一般模式需要對方同意，force 模式直接給予。",
         "&give_Role 身分組ID[,身分組ID...] 人ID [備註]（強制：&give_Role force 身分組ID[,身分組ID...] 人ID [備註]）",
+    ),
+    "nickname": (
+        "設定並持續維持伺服器成員的暱稱；使用 off 可解除強制暱稱。",
+        "&nickname 使用者ID 新暱稱（解除：&nickname 使用者ID off）",
     ),
     "id": ("取得被提及的使用者或身分組 ID。", "&id @使用者或 @身分組"),
     "response": ("回覆目前頻道中的指定訊息。", "&response 訊息ID 回覆內容"),
@@ -151,10 +156,10 @@ def _parse_prefix(content: str) -> tuple[str, str, bool, bool] | None:
 
 def _help_text(store: Any, user_id: str, is_owner: bool) -> str:
     if is_owner:
-        commands = ["help", "say", "button", "react", "snipe", "delete", "give", "give_role", "create-bet", "ban-bet", "start-bet", "stop-bet", "resolve-bet", "log", "id", "response", "sql", "grant", "revoke", "perms", "admin"]
+        commands = ["help", "say", "button", "react", "snipe", "delete", "give", "give_role", "nickname", "create-bet", "ban-bet", "start-bet", "stop-bet", "resolve-bet", "log", "id", "response", "sql", "grant", "revoke", "perms", "admin"]
     else:
         commands = ["help"] + [
-            command for command in ("say", "button", "react", "snipe", "delete", "give", "give_role", "create-bet", "ban-bet", "start-bet", "stop-bet", "resolve-bet", "log", "id", "response")
+            command for command in ("say", "button", "react", "snipe", "delete", "give", "give_role", "nickname", "create-bet", "ban-bet", "start-bet", "stop-bet", "resolve-bet", "log", "id", "response")
             if (
                 store.has_prefix_command(user_id, command)
                 or command == "log"
@@ -407,6 +412,146 @@ async def handle_admin_message(message: discord.Message, store: Any) -> bool:
             await message.channel.send(
                 f"✅ 已授予身分組 {role.mention} Discord 管理員權限。",
                 allowed_mentions=discord.AllowedMentions(roles=True),
+            )
+            return True
+
+        if command == "nickname":
+            if message.guild is None:
+                await message.author.send("&nickname 只能在伺服器頻道使用。")
+                return True
+
+            values = arguments.split(maxsplit=1)
+            if len(values) != 2:
+                await message.channel.send(
+                    "用法：&nickname 使用者ID 新暱稱；解除：&nickname 使用者ID off",
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return True
+
+            user_match = USER_MENTION_PATTERN.fullmatch(values[0])
+            target_id = user_match.group(1) if user_match else values[0]
+            if not ID_PATTERN.fullmatch(target_id):
+                await message.channel.send(
+                    "使用者必須填 Discord 使用者 ID 或 @使用者。",
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return True
+
+            requested_nickname = values[1].strip()
+            if requested_nickname.casefold() in {"off", "clear", "解除", "取消"}:
+                removed = await asyncio.to_thread(
+                    store.clear_forced_nickname,
+                    str(message.guild.id),
+                    str(target_id),
+                )
+                await message.channel.send(
+                    (
+                        f"✅ 已解除使用者 `{target_id}` 的強制暱稱。"
+                        if removed
+                        else f"使用者 `{target_id}` 目前沒有設定強制暱稱。"
+                    ),
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return True
+
+            member = message.guild.get_member(int(target_id))
+            if member is None:
+                try:
+                    member = await message.guild.fetch_member(int(target_id))
+                except (discord.NotFound, discord.Forbidden):
+                    member = None
+                except discord.HTTPException:
+                    await message.channel.send(
+                        "查詢成員時發生錯誤，請稍後再試。",
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
+                    return True
+            if member is None:
+                await message.channel.send(
+                    "找不到這個伺服器成員。",
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return True
+
+            if not 1 <= len(requested_nickname) <= 32:
+                await message.channel.send(
+                    "暱稱必須介於 1 到 32 個字元。",
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return True
+
+            bot_member = message.guild.me
+            if bot_member is None or not bot_member.guild_permissions.manage_nicknames:
+                await message.channel.send(
+                    "機器人需要「管理暱稱」權限才能執行。",
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return True
+            if member.id == message.guild.owner_id or member.top_role >= bot_member.top_role:
+                await message.channel.send(
+                    "無法修改伺服器擁有者，或目標成員的身分組階級不低於機器人。",
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return True
+
+            previous_nickname = await asyncio.to_thread(
+                store.forced_nickname,
+                str(message.guild.id),
+                str(member.id),
+            )
+            await asyncio.to_thread(
+                store.set_forced_nickname,
+                str(message.guild.id),
+                str(member.id),
+                requested_nickname,
+            )
+            try:
+                await member.edit(
+                    nick=requested_nickname,
+                    reason=f"Forced nickname set by administrator {message.author.id}",
+                )
+            except discord.Forbidden:
+                if previous_nickname is None:
+                    await asyncio.to_thread(
+                        store.clear_forced_nickname,
+                        str(message.guild.id),
+                        str(member.id),
+                    )
+                else:
+                    await asyncio.to_thread(
+                        store.set_forced_nickname,
+                        str(message.guild.id),
+                        str(member.id),
+                        previous_nickname,
+                    )
+                await message.channel.send(
+                    "設定暱稱失敗：機器人沒有足夠的管理暱稱權限，或目標階級高於機器人。",
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return True
+            except discord.HTTPException:
+                if previous_nickname is None:
+                    await asyncio.to_thread(
+                        store.clear_forced_nickname,
+                        str(message.guild.id),
+                        str(member.id),
+                    )
+                else:
+                    await asyncio.to_thread(
+                        store.set_forced_nickname,
+                        str(message.guild.id),
+                        str(member.id),
+                        previous_nickname,
+                    )
+                await message.channel.send(
+                    "Discord API 暫時無法設定暱稱，請稍後再試。",
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return True
+
+            await message.channel.send(
+                f"✅ 已將 {member.mention} 的暱稱設定為「{requested_nickname}」，之後被改回時會自動恢復。",
+                allowed_mentions=discord.AllowedMentions(users=True),
             )
             return True
 
