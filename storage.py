@@ -155,6 +155,21 @@ class WorshipStore:
                     PRIMARY KEY (guild_id, user_id)
                 );
 
+                CREATE TABLE IF NOT EXISTS scheduled_mutes (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id TEXT NOT NULL,
+                    user_id TEXT NOT NULL,
+                    start_at INTEGER NOT NULL,
+                    end_at INTEGER NOT NULL,
+                    created_by TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    applied_at INTEGER,
+                    completed_at INTEGER,
+                    CHECK (end_at > start_at)
+                );
+                CREATE INDEX IF NOT EXISTS idx_scheduled_mutes_pending
+                    ON scheduled_mutes(completed_at, start_at, end_at);
+
                 CREATE TABLE IF NOT EXISTS deleted_messages (
                     message_id TEXT PRIMARY KEY,
                     guild_id TEXT NOT NULL,
@@ -1622,6 +1637,87 @@ class WorshipStore:
                 (str(guild_id), str(user_id)),
             )
             return cursor.rowcount > 0
+
+    def create_scheduled_mutes(
+        self,
+        guild_id: str,
+        user_ids: tuple[str, ...] | list[str],
+        start_at: int,
+        end_at: int,
+        created_by: str,
+    ) -> list[int]:
+        if end_at <= start_at:
+            raise ValueError("禁言結束時間必須晚於開始時間")
+        created_at = int(time.time() * 1000)
+        mute_ids: list[int] = []
+        with self.lock, self._connect() as connection:
+            for user_id in dict.fromkeys(str(item) for item in user_ids):
+                cursor = connection.execute(
+                    """
+                    INSERT INTO scheduled_mutes(
+                        guild_id, user_id, start_at, end_at, created_by, created_at
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        str(guild_id),
+                        user_id,
+                        int(start_at),
+                        int(end_at),
+                        str(created_by),
+                        created_at,
+                    ),
+                )
+                mute_ids.append(int(cursor.lastrowid))
+        return mute_ids
+
+    def list_due_scheduled_mutes(self, now: int) -> list[dict[str, Any]]:
+        with self.lock, self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT id, guild_id, user_id, start_at, end_at, created_by
+                FROM scheduled_mutes
+                WHERE completed_at IS NULL
+                  AND start_at <= ?
+                  AND end_at > ?
+                ORDER BY start_at ASC, id ASC
+                """,
+                (int(now), int(now)),
+            ).fetchall()
+        return [
+            {
+                "id": int(row[0]),
+                "guild_id": str(row[1]),
+                "user_id": str(row[2]),
+                "start_at": int(row[3]),
+                "end_at": int(row[4]),
+                "created_by": str(row[5]),
+            }
+            for row in rows
+        ]
+
+    def mark_scheduled_mute_applied(self, mute_id: int, applied_at: int) -> None:
+        with self.lock, self._connect() as connection:
+            connection.execute(
+                """
+                UPDATE scheduled_mutes
+                SET applied_at = COALESCE(applied_at, ?)
+                WHERE id = ? AND completed_at IS NULL
+                """,
+                (int(applied_at), int(mute_id)),
+            )
+
+    def complete_expired_scheduled_mutes(self, now: int) -> int:
+        with self.lock, self._connect() as connection:
+            cursor = connection.execute(
+                """
+                UPDATE scheduled_mutes
+                SET completed_at = ?
+                WHERE completed_at IS NULL AND end_at <= ?
+                """,
+                (int(now), int(now)),
+            )
+            return cursor.rowcount
 
     def revoke_prefix_command(self, user_id: str, command: str) -> bool:
         with self.lock, self._connect() as connection:

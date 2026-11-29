@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 import sqlite3
+import time
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
@@ -26,6 +27,7 @@ from .bets import (
 )
 from .roles import GiveRoleConfirmView
 from .sql import SqlConfirmView, is_read_only_sql, sql_result_embed
+from .mute import MuteScheduler, format_mute_time, parse_mute_arguments
 
 
 ADMIN_USER_ID = "1246096914634510417"
@@ -35,7 +37,7 @@ USER_MENTION_PATTERN = re.compile(r"^<@!?(\d{17,20})>$")
 ROLE_MENTION_PATTERN = re.compile(r"^<@&(\d{17,20})>$")
 BUTTON_PATTERN = re.compile(r"^\s*(\d+)\s+(\d+)\s*$", re.IGNORECASE)
 GIVE_FORCE_WORDS = frozenset({"force", "forced", "強制", "直接"})
-PERMISSION_COMMANDS = frozenset({"say", "button", "snipe", "react", "delete", "give", "give_role", "id", "response", "create-bet", "ban-bet", "start-bet", "stop-bet", "resolve-bet", "log", "nickname"})
+PERMISSION_COMMANDS = frozenset({"say", "button", "snipe", "react", "delete", "give", "give_role", "id", "response", "create-bet", "ban-bet", "start-bet", "stop-bet", "resolve-bet", "log", "nickname", "mute"})
 OWNER_ONLY_COMMANDS = frozenset({"admin", "grant", "revoke", "perms", "sql"})
 SNIPE_ALIASES = frozenset({"snipe", "deleted"})
 MONEY_LOG_ALIASES = frozenset({"log", "money-log", "moneylog"})
@@ -95,6 +97,10 @@ COMMAND_INFO = {
     "nickname": (
         "設定並持續維持伺服器成員的暱稱；使用 off 可解除強制暱稱。",
         "&nickname 使用者ID 新暱稱（解除：&nickname 使用者ID off）",
+    ),
+    "mute": (
+        "在指定時間範圍暫時禁言一位或多位伺服器成員。",
+        "&mute @使用者,@使用者 開始時間-結束時間（例如：20:00-21:00 或 20:00:21:00）",
     ),
     "id": ("取得被提及的使用者或身分組 ID。", "&id @使用者或 @身分組"),
     "response": ("回覆目前頻道中的指定訊息。", "&response 訊息ID 回覆內容"),
@@ -156,10 +162,10 @@ def _parse_prefix(content: str) -> tuple[str, str, bool, bool] | None:
 
 def _help_text(store: Any, user_id: str, is_owner: bool) -> str:
     if is_owner:
-        commands = ["help", "say", "button", "react", "snipe", "delete", "give", "give_role", "nickname", "create-bet", "ban-bet", "start-bet", "stop-bet", "resolve-bet", "log", "id", "response", "sql", "grant", "revoke", "perms", "admin"]
+        commands = ["help", "say", "button", "react", "snipe", "delete", "give", "give_role", "nickname", "mute", "create-bet", "ban-bet", "start-bet", "stop-bet", "resolve-bet", "log", "id", "response", "sql", "grant", "revoke", "perms", "admin"]
     else:
         commands = ["help"] + [
-            command for command in ("say", "button", "react", "snipe", "delete", "give", "give_role", "nickname", "create-bet", "ban-bet", "start-bet", "stop-bet", "resolve-bet", "log", "id", "response")
+            command for command in ("say", "button", "react", "snipe", "delete", "give", "give_role", "nickname", "mute", "create-bet", "ban-bet", "start-bet", "stop-bet", "resolve-bet", "log", "id", "response")
             if (
                 store.has_prefix_command(user_id, command)
                 or command == "log"
@@ -300,7 +306,11 @@ async def _send_sql_message(
         return None
 
 
-async def handle_admin_message(message: discord.Message, store: Any) -> bool:
+async def handle_admin_message(
+    message: discord.Message,
+    store: Any,
+    mute_scheduler: MuteScheduler | None = None,
+) -> bool:
     """Handle one permitted prefix command and return whether it was handled."""
     if message.author.bot:
         return False
@@ -551,6 +561,94 @@ async def handle_admin_message(message: discord.Message, store: Any) -> bool:
 
             await message.channel.send(
                 f"✅ 已將 {member.mention} 的暱稱設定為「{requested_nickname}」，之後被改回時會自動恢復。",
+                allowed_mentions=discord.AllowedMentions(users=True),
+            )
+            return True
+
+        if command == "mute":
+            if message.guild is None:
+                await message.author.send("&mute 只能在伺服器頻道使用。")
+                return True
+            if mute_scheduler is None:
+                await message.channel.send(
+                    "禁言排程尚未啟動，請重新啟動機器人後再試。",
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return True
+
+            try:
+                request = parse_mute_arguments(arguments)
+            except ValueError as error:
+                await message.channel.send(
+                    f"❌ {error}",
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return True
+
+            bot_member = message.guild.me
+            if bot_member is None or not bot_member.guild_permissions.moderate_members:
+                await message.channel.send(
+                    "機器人需要「管理成員」權限才能執行暫時禁言。",
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return True
+
+            members: list[discord.Member] = []
+            missing_ids: list[str] = []
+            for target_id in request.target_ids:
+                member = message.guild.get_member(int(target_id))
+                if member is None:
+                    try:
+                        member = await message.guild.fetch_member(int(target_id))
+                    except discord.NotFound:
+                        member = None
+                    except discord.Forbidden:
+                        member = None
+                    except discord.HTTPException:
+                        await message.channel.send(
+                            f"查詢使用者 `{target_id}` 時發生錯誤，請稍後再試。",
+                            allowed_mentions=discord.AllowedMentions.none(),
+                        )
+                        return True
+                if member is None:
+                    missing_ids.append(target_id)
+                    continue
+                if member.id == message.guild.owner_id:
+                    await message.channel.send(
+                        f"無法禁言伺服器擁有者：{member.mention}",
+                        allowed_mentions=discord.AllowedMentions(users=True),
+                    )
+                    return True
+                if member.top_role >= bot_member.top_role:
+                    await message.channel.send(
+                        f"無法禁言 {member.mention}：對方最高身分組不低於機器人。",
+                        allowed_mentions=discord.AllowedMentions(users=True),
+                    )
+                    return True
+                members.append(member)
+
+            if missing_ids:
+                await message.channel.send(
+                    "找不到伺服器成員：" + ", ".join(f"`{user_id}`" for user_id in missing_ids),
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return True
+
+            await mute_scheduler.schedule(
+                str(message.guild.id),
+                request.target_ids,
+                request.start_at_ms,
+                request.end_at_ms,
+                str(message.author.id),
+            )
+            start_text = format_mute_time(request.start_at_ms)
+            end_text = format_mute_time(request.end_at_ms)
+            members_text = ", ".join(member.mention for member in members)
+            status_text = "已開始執行" if request.start_at_ms <= int(time.time() * 1000) else "已排程"
+            await message.channel.send(
+                f"✅ {status_text}禁言：{members_text}\n"
+                f"時間：{start_text} 至 {end_text}\n"
+                "這是 Discord 暫時禁言，結束時間到後會自動解除。",
                 allowed_mentions=discord.AllowedMentions(users=True),
             )
             return True
@@ -1313,10 +1411,19 @@ async def _handle_permission_command(
 
     invalid = sorted(set(requested) - PERMISSION_COMMANDS)
     if invalid:
+        available_commands = (
+            "say", "button", "react", "snipe", "delete", "give", "give_role",
+            "nickname", "mute", "create-bet", "ban-bet", "start-bet", "stop-bet",
+            "resolve-bet", "log", "id", "response",
+        )
         await message.author.send(
             "不可授權的指令："
             + "、".join(f"&{name}" for name in invalid)
-            + "。可授權：&say、&button、&react、&snipe、&delete、&give、&give_Role、&create-bet、&ban-bet、&start-bet、&stop、&resolve-bet、&log、&id、&response"
+            + "。可授權："
+            + "、".join(
+                f"&give_Role" if name == "give_role" else f"&{name}"
+                for name in available_commands
+            )
         )
         return
 

@@ -25,6 +25,7 @@ def run_gateway(config: Config) -> None:
         from discord import app_commands
     except ImportError as exc:
         raise RuntimeError("Gateway 模式需要安裝 discord.py：pip install -r requirements.txt") from exc
+    from commands.admin.mute import MuteScheduler
 
     store = WorshipStore(config.data_file)
     backup = GoogleDriveBackup(config)
@@ -39,6 +40,7 @@ def run_gateway(config: Config) -> None:
             self.tree = app_commands.CommandTree(self)
             self.commands_synced = False
             self.backup_task: asyncio.Task | None = None
+            self.mute_task: asyncio.Task | None = None
 
         async def setup_hook(self) -> None:
             # Open bet cards are long-lived.  Register one shared persistent
@@ -61,6 +63,7 @@ def run_gateway(config: Config) -> None:
             LOGGER.info("guild sync will run after login")
 
     client = GatewayClient()
+    mute_scheduler = MuteScheduler(client, store)
     register_all(client.tree, discord, app_commands, context)
 
     async def notify_backup_failure(error: Exception) -> None:
@@ -130,6 +133,11 @@ def run_gateway(config: Config) -> None:
             client.backup_task = asyncio.create_task(
                 backup.run_periodically(store.path, on_error=notify_backup_failure),
                 name="google-drive-database-backup",
+            )
+        if client.mute_task is None:
+            client.mute_task = asyncio.create_task(
+                mute_scheduler.run_periodically(),
+                name="scheduled-discord-mutes",
             )
         if client.commands_synced:
             return
@@ -233,6 +241,6 @@ def run_gateway(config: Config) -> None:
         if await handle_google_drive_token(message):
             return
         await handle_quick_checkin(message, context)
-        await handle_admin_message(message, store)
+        await handle_admin_message(message, store, mute_scheduler)
 
     client.run(config.bot_token)
