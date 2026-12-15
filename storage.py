@@ -521,6 +521,114 @@ class WorshipStore:
                 for row in rows
             ]
 
+    def claim_quick_checkin(
+        self,
+        user_id: str,
+        day: str,
+        now_ms: int,
+        daily_base_reward: int,
+        daily_multiplier: float,
+        hourly_base_reward: int,
+        saved_hours: int,
+        hourly_multiplier: float,
+    ) -> dict[str, Any]:
+        """Claim both automatic check-ins in one SQLite transaction."""
+        user_id = str(user_id)
+        now_ms = int(now_ms)
+        with self.lock, self._connect() as connection:
+            self._purge_economy_currency_logs(connection, now_ms)
+            account = self._select_economy_account(connection, user_id)
+
+            daily = dict(account)
+            daily["base_reward"] = int(daily_base_reward)
+            daily["multiplier"] = float(daily_multiplier)
+            daily["random_multiplier"] = 1.0
+            if account["last_daily_date"] == day:
+                daily["claimed"] = False
+                daily["reward"] = 0
+            else:
+                daily_reward = int(round(daily_base_reward * daily_multiplier))
+                connection.execute(
+                    """
+                    UPDATE economy_accounts
+                    SET fumao_coins = fumao_coins + ?, last_daily_date = ?
+                    WHERE user_id = ?
+                    """,
+                    (daily_reward, day, user_id),
+                )
+                self._record_economy_currency_change(
+                    connection,
+                    user_id,
+                    "fumao_coins",
+                    daily_reward,
+                    "每日簽到",
+                    now_ms,
+                )
+                daily = self._select_economy_account(connection, user_id)
+                daily["claimed"] = True
+                daily["reward"] = daily_reward
+                daily["base_reward"] = int(daily_base_reward)
+                daily["random_multiplier"] = 1.0
+                daily["multiplier"] = float(daily_multiplier)
+
+            account = self._select_economy_account(connection, user_id)
+            last_hourly_at = account["last_hourly_at"]
+            hour_ms = 3_600_000
+            current_hour_start = (now_ms // hour_ms) * hour_ms
+            if last_hourly_at is None:
+                accumulated_hours = 1
+            else:
+                last_hour_start = (int(last_hourly_at) // hour_ms) * hour_ms
+                accumulated_hours = max(
+                    0,
+                    (current_hour_start - last_hour_start) // hour_ms,
+                )
+
+            hourly = dict(account)
+            hourly["base_reward"] = int(hourly_base_reward)
+            hourly["multiplier"] = float(hourly_multiplier)
+            if accumulated_hours < 1:
+                hourly["claimed"] = False
+                hourly["reward"] = 0
+                hourly["accumulated_hours"] = 0
+                hourly["next_hourly_at"] = current_hour_start + hour_ms
+            else:
+                accumulated_hours = min(
+                    accumulated_hours,
+                    max(1, int(saved_hours)),
+                )
+                hourly_reward = int(
+                    round(hourly_base_reward * accumulated_hours * hourly_multiplier)
+                )
+                connection.execute(
+                    """
+                    UPDATE economy_accounts
+                    SET fumao_coins = fumao_coins + ?, last_hourly_at = ?
+                    WHERE user_id = ?
+                    """,
+                    (hourly_reward, current_hour_start, user_id),
+                )
+                self._record_economy_currency_change(
+                    connection,
+                    user_id,
+                    "fumao_coins",
+                    hourly_reward,
+                    "每小時簽到",
+                    now_ms,
+                )
+                hourly = self._select_economy_account(connection, user_id)
+                hourly["claimed"] = True
+                hourly["reward"] = hourly_reward
+                hourly["base_reward"] = int(hourly_base_reward)
+                hourly["multiplier"] = float(hourly_multiplier)
+                hourly["accumulated_hours"] = accumulated_hours
+
+            return {
+                "daily": daily,
+                "hourly": hourly,
+                "account": self._select_economy_account(connection, user_id),
+            }
+
     def claim_daily(
         self,
         user_id: str,

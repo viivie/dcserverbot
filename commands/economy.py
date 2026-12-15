@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import logging
 import math
 import random
 import time
@@ -20,6 +21,7 @@ if TYPE_CHECKING:
 
 
 TAIPEI = timezone(timedelta(hours=8), name="UTC+8")
+LOGGER = logging.getLogger("fumao-worship-bot")
 EMBED_COLOR = 0xE7A0B4
 BASE_REWARD_MIN = 100
 BASE_REWARD_MAX = 200
@@ -367,6 +369,7 @@ async def _claim_daily(context: CommandContext, user_id: int, now: datetime) -> 
 async def _claim_hourly(
     context: CommandContext,
     user_id: int,
+    now_ms: int | None = None,
 ) -> dict[str, Any]:
     account_before = await asyncio.to_thread(
         context.store.economy_account,
@@ -376,7 +379,7 @@ async def _claim_hourly(
     return await asyncio.to_thread(
         context.store.claim_hourly,
         str(user_id),
-        int(time.time() * 1000),
+        int(time.time() * 1000) if now_ms is None else int(now_ms),
         random.randint(BASE_REWARD_MIN, BASE_REWARD_MAX),
         level.saved_hours,
         level.hourly_multiplier,
@@ -388,6 +391,7 @@ def _quick_checkin_sections(
     daily: dict[str, Any],
     hourly: dict[str, Any],
     current_account: dict[str, Any],
+    now: datetime | None = None,
 ) -> list[str]:
     coin = _currency_emoji(guild, "FumaoCoin")
 
@@ -448,7 +452,7 @@ def _quick_checkin_sections(
             f"### 簽到結果\n{received_text}"
             f"當前餘額：**{_number(current_account['fumao_coins'])}** {coin} 芙帽幣．"
             f"等級：Lv.{current_account['level']}\n"
-            f"今天 {_period_time(datetime.now(TAIPEI))}"
+            f"今天 {_period_time(now or datetime.now(TAIPEI))}"
         ),
     ]
 
@@ -558,19 +562,42 @@ async def handle_quick_checkin(message: discord.Message, context: CommandContext
         return False
 
     now = datetime.now(TAIPEI)
-    daily, hourly = await asyncio.gather(
-        _claim_daily(context, message.author.id, now),
-        _claim_hourly(context, message.author.id),
-    )
-    current_account = await asyncio.to_thread(
-        context.store.economy_account,
-        str(message.author.id),
-    )
+    try:
+        account_before = await asyncio.to_thread(
+            context.store.economy_account,
+            str(message.author.id),
+        )
+        level = level_data(account_before["level"])
+        result = await asyncio.to_thread(
+            context.store.claim_quick_checkin,
+            str(message.author.id),
+            now.date().isoformat(),
+            int(now.timestamp() * 1000),
+            random.randint(DAILY_BASE_REWARD, DAILY_BASE_REWARD * 2),
+            level.daily_multiplier,
+            random.randint(BASE_REWARD_MIN, BASE_REWARD_MAX),
+            level.saved_hours,
+            level.hourly_multiplier,
+        )
+    except Exception:
+        LOGGER.exception("quick check-in failed for user %s", message.author.id)
+        return False
+
+    daily = result["daily"]
+    hourly = result["hourly"]
+    current_account = result["account"]
+
     await message.reply(
         view=CheckinLayoutView(
             context,
             message.author,
-            _quick_checkin_sections(message.guild, daily, hourly, current_account),
+            _quick_checkin_sections(
+                message.guild,
+                daily,
+                hourly,
+                current_account,
+                now,
+            ),
             show_upgrade_button=True,
         ),
         allowed_mentions=discord.AllowedMentions.none(),
