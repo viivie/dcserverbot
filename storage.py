@@ -170,6 +170,21 @@ class WorshipStore:
                 CREATE INDEX IF NOT EXISTS idx_scheduled_mutes_pending
                     ON scheduled_mutes(completed_at, start_at, end_at);
 
+                CREATE TABLE IF NOT EXISTS entertainment_draw_logs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    guild_id TEXT NOT NULL,
+                    channel_id TEXT NOT NULL,
+                    registration_message_id TEXT NOT NULL,
+                    created_by TEXT NOT NULL,
+                    participant_data TEXT NOT NULL DEFAULT '[]',
+                    hunter_id TEXT,
+                    survivor_ids TEXT NOT NULL DEFAULT '[]',
+                    status TEXT NOT NULL,
+                    created_at INTEGER NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS idx_entertainment_draw_logs_guild_time
+                    ON entertainment_draw_logs(guild_id, created_at DESC);
+
                 CREATE TABLE IF NOT EXISTS deleted_messages (
                     message_id TEXT PRIMARY KEY,
                     guild_id TEXT NOT NULL,
@@ -1826,6 +1841,85 @@ class WorshipStore:
                 (int(now), int(now)),
             )
             return cursor.rowcount
+
+    def record_entertainment_draw(
+        self,
+        guild_id: str,
+        channel_id: str,
+        registration_message_id: str,
+        created_by: str,
+        participant_data: list[dict[str, str]],
+        hunter_id: str | None,
+        survivor_ids: list[str],
+        status: str,
+        created_at: int,
+    ) -> int:
+        if status not in {"completed", "no_valid_match"}:
+            raise ValueError("無效的娛樂抽籤結果狀態")
+        with self.lock, self._connect() as connection:
+            cursor = connection.execute(
+                """
+                INSERT INTO entertainment_draw_logs(
+                    guild_id, channel_id, registration_message_id, created_by,
+                    participant_data, hunter_id, survivor_ids, status, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    str(guild_id),
+                    str(channel_id),
+                    str(registration_message_id),
+                    str(created_by),
+                    json.dumps(participant_data, ensure_ascii=False, separators=(",", ":")),
+                    str(hunter_id) if hunter_id is not None else None,
+                    json.dumps([str(user_id) for user_id in survivor_ids]),
+                    status,
+                    int(created_at),
+                ),
+            )
+            return int(cursor.lastrowid)
+
+    def recent_entertainment_draws(
+        self,
+        guild_id: str,
+        limit: int = 10,
+    ) -> list[dict[str, Any]]:
+        with self.lock, self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT id, channel_id, registration_message_id, created_by,
+                       participant_data, hunter_id, survivor_ids, status, created_at
+                FROM entertainment_draw_logs
+                WHERE guild_id = ?
+                ORDER BY created_at DESC, id DESC
+                LIMIT ?
+                """,
+                (str(guild_id), max(1, min(int(limit), 50))),
+            ).fetchall()
+
+        result: list[dict[str, Any]] = []
+        for row in rows:
+            try:
+                participant_data = json.loads(row[4])
+            except (TypeError, json.JSONDecodeError):
+                participant_data = []
+            try:
+                survivor_ids = json.loads(row[6])
+            except (TypeError, json.JSONDecodeError):
+                survivor_ids = []
+            result.append(
+                {
+                    "id": int(row[0]),
+                    "channel_id": str(row[1]),
+                    "registration_message_id": str(row[2]),
+                    "created_by": str(row[3]),
+                    "participant_data": participant_data,
+                    "hunter_id": str(row[5]) if row[5] is not None else None,
+                    "survivor_ids": [str(user_id) for user_id in survivor_ids],
+                    "status": str(row[7]),
+                    "created_at": int(row[8]),
+                }
+            )
+        return result
 
     def revoke_prefix_command(self, user_id: str, command: str) -> bool:
         with self.lock, self._connect() as connection:

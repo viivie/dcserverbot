@@ -2,8 +2,11 @@
 
 from __future__ import annotations
 
+import asyncio
+import logging
 import random
 import time
+from datetime import datetime, timedelta, timezone
 from typing import Any, TYPE_CHECKING
 
 import discord
@@ -12,6 +15,9 @@ from components_v2 import v2_view_from_embed
 
 if TYPE_CHECKING:
     from commands.context import CommandContext
+
+
+LOGGER = logging.getLogger("fumao-worship-bot")
 
 
 HUNTER_TALENTS = ["封窗", "一刀", "張狂", "底牌", "無"]
@@ -138,12 +144,32 @@ def _draw_registered_match(
 def _registration_result_embed(
     discord_module: Any,
     view: "RegistrationView",
+    result: tuple[Any, list[Any]] | None = None,
 ) -> Any:
-    result = _draw_registered_match(view.registrants)
+    if result is None:
+        result = _draw_registered_match(view.registrants)
+    hunter_candidates = [
+        user
+        for user, avoid in view.registrants.values()
+        if avoid != "監管"
+    ]
+    survivor_candidates = [
+        user
+        for user, avoid in view.registrants.values()
+        if avoid != "求生"
+    ]
+    hunter_candidates_text = "、".join(
+        user.mention for user in hunter_candidates
+    ) or "無"
+    survivor_candidates_text = "、".join(
+        user.mention for user in survivor_candidates
+    ) or "無"
     if result is None:
         description = (
             f"共 {len(view.registrants)} 人報名，但沒有符合條件的完整對局。\n"
-            "至少需要 1 名可擔任監管者的玩家與 4 名可擔任求生者的玩家。"
+            "至少需要 1 名可擔任監管者的玩家與 4 名可擔任求生者的玩家。\n\n"
+            f"監管可打\n{hunter_candidates_text} → 最終選出：無法分配\n\n"
+            f"求生可打\n{survivor_candidates_text} → 最終選出：無法分配"
         )
     else:
         hunter, survivors = result
@@ -154,6 +180,10 @@ def _registration_result_embed(
                 f"{index} 號位：{user.mention}"
                 for index, user in enumerate(survivors, 1)
             )
+            + "\n\n"
+            + f"監管可打\n{hunter_candidates_text} → 最終選出：{hunter.mention}\n\n"
+            + f"求生可打\n{survivor_candidates_text} → 最終選出："
+            + "、".join(user.mention for user in survivors)
         )
     embed = discord_module.Embed(
         title="🎲 對局分配完成",
@@ -165,7 +195,15 @@ def _registration_result_embed(
 
 
 class RegistrationView(discord.ui.View):
-    def __init__(self, timeout_seconds: int) -> None:
+    def __init__(
+        self,
+        timeout_seconds: int,
+        *,
+        store: Any = None,
+        guild_id: str | None = None,
+        channel_id: str | None = None,
+        created_by: str | None = None,
+    ) -> None:
         # The command's old duration argument is kept for compatibility and
         # display, but the button itself no longer expires automatically.
         super().__init__(timeout=None)
@@ -174,6 +212,10 @@ class RegistrationView(discord.ui.View):
         self.message: Any = None
         self.closed = False
         self.created_at = time.monotonic()
+        self.store = store
+        self.guild_id = guild_id
+        self.channel_id = channel_id
+        self.created_by = created_by
 
         button = discord.ui.Button(
             label="點我報名",
@@ -205,15 +247,45 @@ class RegistrationView(discord.ui.View):
     async def finish(self) -> bool:
         if self.closed:
             return False
+        result = _draw_registered_match(self.registrants)
         self.closed = True
         self.clear_items()
         if self.message is not None:
             ACTIVE_REGISTRATIONS.pop(int(self.message.id), None)
+            if self.store is not None:
+                participant_data = [
+                    {"user_id": str(user.id), "avoid": avoid}
+                    for user, avoid in self.registrants.values()
+                ]
+                hunter_id = str(result[0].id) if result is not None else None
+                survivor_ids = (
+                    [str(user.id) for user in result[1]] if result is not None else []
+                )
+                try:
+                    await asyncio.to_thread(
+                        self.store.record_entertainment_draw,
+                        self.guild_id or str(self.message.guild.id),
+                        self.channel_id or str(self.message.channel.id),
+                        str(self.message.id),
+                        self.created_by or "0",
+                        participant_data,
+                        hunter_id,
+                        survivor_ids,
+                        "completed" if result is not None else "no_valid_match",
+                        int(time.time() * 1000),
+                    )
+                except Exception:
+                    LOGGER.exception(
+                        "could not record entertainment draw for message %s",
+                        self.message.id,
+                    )
         if self.message is None:
             return True
         try:
             await self.message.edit(
-                view=v2_view_from_embed(_registration_result_embed(discord, self))
+                view=v2_view_from_embed(
+                    _registration_result_embed(discord, self, result)
+                )
             )
         except (discord.NotFound, discord.HTTPException):
             pass
@@ -319,7 +391,13 @@ def register_entertainment(
             )
             return
 
-        registration_view = RegistrationView(timeout_seconds)
+        registration_view = RegistrationView(
+            timeout_seconds,
+            store=context.store,
+            guild_id=str(interaction.guild.id),
+            channel_id=str(interaction.channel.id),
+            created_by=str(interaction.user.id),
+        )
         await interaction.response.send_message(
             view=v2_view_from_embed(
                 _registration_embed(discord_module, registration_view),
@@ -328,5 +406,59 @@ def register_entertainment(
         )
         registration_view.message = await interaction.original_response()
         register_active_registration(registration_view)
+
+    @entertainment.command(name="抽籤紀錄", description="查看最近的娛樂報名抽籤結果")
+    @app_commands.guild_only()
+    @app_commands.describe(limit="顯示最近幾筆紀錄，最多 20 筆")
+    async def draw_history(interaction: Any, limit: int = 10) -> None:
+        if not 1 <= limit <= 20:
+            await interaction.response.send_message(
+                "紀錄數量必須介於 1 到 20 筆。",
+                ephemeral=True,
+            )
+            return
+
+        records = await asyncio.to_thread(
+            context.store.recent_entertainment_draws,
+            str(interaction.guild.id),
+            limit,
+        )
+        if not records:
+            await interaction.response.send_message(
+                "目前沒有娛樂報名抽籤紀錄。",
+                ephemeral=True,
+            )
+            return
+
+        taipei = timezone(timedelta(hours=8), name="UTC+8")
+        lines: list[str] = []
+        for record in records:
+            created_at = datetime.fromtimestamp(
+                record["created_at"] / 1000,
+                tz=timezone.utc,
+            ).astimezone(taipei).strftime("%m-%d %H:%M")
+            participant_count = len(record["participant_data"])
+            if record["status"] == "completed":
+                hunter = f"<@{record['hunter_id']}>"
+                survivors = "、".join(
+                    f"<@{user_id}>" for user_id in record["survivor_ids"]
+                )
+                result_text = f"監管：{hunter}\n求生：{survivors}"
+            else:
+                result_text = "沒有符合條件的完整對局"
+            lines.append(
+                f"**{created_at}**｜{participant_count} 人｜"
+                f"頻道 <#{record['channel_id']}>\n{result_text}"
+            )
+
+        embed = discord_module.Embed(
+            title="📜 娛樂報名抽籤紀錄",
+            description="\n\n".join(lines),
+            color=0x5865F2,
+        )
+        await interaction.response.send_message(
+            view=v2_view_from_embed(embed),
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
 
     tree.add_command(entertainment)
