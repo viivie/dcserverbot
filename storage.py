@@ -84,6 +84,32 @@ class WorshipStore:
                 CREATE INDEX IF NOT EXISTS idx_economy_currency_logs_user_time
                     ON economy_currency_logs(user_id, created_at DESC);
 
+                CREATE TABLE IF NOT EXISTS redeem_codes (
+                    code TEXT PRIMARY KEY,
+                    currency TEXT NOT NULL,
+                    amount INTEGER NOT NULL CHECK(amount > 0),
+                    max_redemptions INTEGER NOT NULL
+                        CHECK(max_redemptions = -1 OR max_redemptions > 0),
+                    condition_field TEXT,
+                    condition_operator TEXT,
+                    condition_value INTEGER,
+                    created_by TEXT NOT NULL,
+                    created_at INTEGER NOT NULL,
+                    disabled_at INTEGER
+                );
+                CREATE INDEX IF NOT EXISTS idx_redeem_codes_created
+                    ON redeem_codes(created_at DESC);
+
+                CREATE TABLE IF NOT EXISTS redeem_code_claims (
+                    code TEXT NOT NULL,
+                    user_id TEXT NOT NULL,
+                    redeemed_at INTEGER NOT NULL,
+                    PRIMARY KEY (code, user_id),
+                    FOREIGN KEY (code) REFERENCES redeem_codes(code)
+                );
+                CREATE INDEX IF NOT EXISTS idx_redeem_code_claims_code
+                    ON redeem_code_claims(code, redeemed_at DESC);
+
                 CREATE TABLE IF NOT EXISTS bets (
                     message_id TEXT PRIMARY KEY,
                     guild_id TEXT NOT NULL,
@@ -476,6 +502,244 @@ class WorshipStore:
     def economy_account(self, user_id: str) -> dict[str, Any]:
         with self.lock, self._connect() as connection:
             return self._select_economy_account(connection, str(user_id))
+
+    def create_redeem_code(
+        self,
+        code: str,
+        currency: str,
+        amount: int,
+        max_redemptions: int = 1,
+        condition_field: str | None = None,
+        condition_operator: str | None = None,
+        condition_value: int | None = None,
+        created_by: str = "system",
+    ) -> None:
+        """Create a redeem code with an optional account condition.
+
+        ``max_redemptions`` is the total number of successful uses across all
+        users.  ``-1`` means unlimited.  Each user is still limited to one use
+        of the same code by ``redeem_code_claims``.
+        """
+        currency_columns = {
+            "fumao_coins": "fumao_coins",
+            "crystals": "crystals",
+            "grace": "grace",
+        }
+        if currency not in currency_columns:
+            raise ValueError(f"未知的貨幣種類：{currency}")
+        amount = int(amount)
+        if not 1 <= amount <= 9_000_000_000_000_000_000:
+            raise ValueError("兌換碼發放數量超出允許範圍。")
+        max_redemptions = int(max_redemptions)
+        if max_redemptions == 0 or max_redemptions < -1 or max_redemptions > 9_000_000_000_000_000_000:
+            raise ValueError("可兌換次數只能是 -1 或正整數。")
+        valid_condition_fields = {"fumao_coins", "crystals", "grace", "level"}
+        if condition_field is None:
+            if condition_operator is not None or condition_value is not None:
+                raise ValueError("兌換條件資料不完整。")
+        else:
+            if condition_field not in valid_condition_fields or condition_value is None:
+                raise ValueError("兌換條件欄位無效或資料不完整。")
+            if condition_operator not in {"==", ">=", "<=", ">", "<"}:
+                raise ValueError("兌換條件運算子無效。")
+            if abs(int(condition_value)) > 9_000_000_000_000_000_000:
+                raise ValueError("兌換條件數值超出允許範圍。")
+
+        normalized_code = str(code).strip().upper()
+        now_ms = int(time.time() * 1000)
+        try:
+            with self.lock, self._connect() as connection:
+                connection.execute(
+                    """
+                    INSERT INTO redeem_codes(
+                        code, currency, amount, max_redemptions,
+                        condition_field, condition_operator, condition_value,
+                        created_by, created_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        normalized_code,
+                        currency,
+                        amount,
+                        max_redemptions,
+                        condition_field,
+                        condition_operator,
+                        int(condition_value) if condition_value is not None else None,
+                        str(created_by),
+                        now_ms,
+                    ),
+                )
+        except sqlite3.IntegrityError as error:
+            raise ValueError("這個兌換碼已存在。") from error
+
+    @staticmethod
+    def _redeem_condition_matches(
+        account: dict[str, Any],
+        field: str,
+        operator: str,
+        expected: int,
+    ) -> tuple[bool, int]:
+        current = int(account.get(field, 0))
+        expected = int(expected)
+        matches = {
+            "==": current == expected,
+            ">=": current >= expected,
+            "<=": current <= expected,
+            ">": current > expected,
+            "<": current < expected,
+        }
+        return bool(matches.get(operator, False)), current
+
+    def redeem_code(
+        self,
+        code: str,
+        user_id: str,
+        now_ms: int | None = None,
+    ) -> dict[str, Any]:
+        """Atomically redeem a code and return a status/result dictionary."""
+        normalized_code = str(code).strip().upper()
+        current_ms = int(time.time() * 1000) if now_ms is None else int(now_ms)
+        currency_columns = {
+            "fumao_coins": "fumao_coins",
+            "crystals": "crystals",
+            "grace": "grace",
+        }
+
+        with self.lock, self._connect() as connection:
+            row = connection.execute(
+                """
+                SELECT code, currency, amount, max_redemptions,
+                       condition_field, condition_operator, condition_value,
+                       disabled_at
+                FROM redeem_codes
+                WHERE code = ?
+                """,
+                (normalized_code,),
+            ).fetchone()
+            if row is None:
+                return {"status": "not_found", "code": normalized_code}
+
+            code_value = str(row[0])
+            currency = str(row[1])
+            amount = int(row[2])
+            max_redemptions = int(row[3])
+            condition_field = str(row[4]) if row[4] is not None else None
+            condition_operator = str(row[5]) if row[5] is not None else None
+            condition_value = int(row[6]) if row[6] is not None else None
+            if row[7] is not None:
+                return {"status": "disabled", "code": code_value}
+
+            already_claimed = connection.execute(
+                """
+                SELECT 1
+                FROM redeem_code_claims
+                WHERE code = ? AND user_id = ?
+                """,
+                (code_value, str(user_id)),
+            ).fetchone()
+            if already_claimed is not None:
+                return {"status": "already_redeemed", "code": code_value}
+
+            used_count = int(
+                connection.execute(
+                    "SELECT COUNT(*) FROM redeem_code_claims WHERE code = ?",
+                    (code_value,),
+                ).fetchone()[0]
+            )
+            if max_redemptions != -1 and used_count >= max_redemptions:
+                return {
+                    "status": "exhausted",
+                    "code": code_value,
+                    "max_redemptions": max_redemptions,
+                    "used_count": used_count,
+                }
+
+            account = self._select_economy_account(connection, str(user_id))
+            if condition_field is not None and condition_operator is not None and condition_value is not None:
+                matched, current_value = self._redeem_condition_matches(
+                    account,
+                    condition_field,
+                    condition_operator,
+                    condition_value,
+                )
+                if not matched:
+                    return {
+                        "status": "condition_failed",
+                        "code": code_value,
+                        "condition_field": condition_field,
+                        "condition_operator": condition_operator,
+                        "condition_value": condition_value,
+                        "current_value": current_value,
+                    }
+
+            column = currency_columns.get(currency)
+            if column is None:
+                return {"status": "invalid", "code": code_value}
+            if int(account[currency]) > 9_223_372_036_854_775_807 - amount:
+                return {"status": "balance_overflow", "code": code_value}
+
+            connection.execute(
+                """
+                INSERT INTO redeem_code_claims(code, user_id, redeemed_at)
+                VALUES (?, ?, ?)
+                """,
+                (code_value, str(user_id), current_ms),
+            )
+            connection.execute(
+                f"UPDATE economy_accounts SET {column} = {column} + ? WHERE user_id = ?",
+                (amount, str(user_id)),
+            )
+            self._record_economy_currency_change(
+                connection,
+                str(user_id),
+                currency,
+                amount,
+                f"兌換碼 {code_value}",
+                current_ms,
+            )
+            account = self._select_economy_account(connection, str(user_id))
+            return {
+                "status": "redeemed",
+                "code": code_value,
+                "currency": currency,
+                "amount": amount,
+                "balance": int(account[currency]),
+                "max_redemptions": max_redemptions,
+                "used_count": used_count + 1,
+            }
+
+    def list_redeem_codes(self, limit: int = 50) -> list[dict[str, Any]]:
+        with self.lock, self._connect() as connection:
+            rows = connection.execute(
+                """
+                SELECT code, currency, amount, max_redemptions,
+                       condition_field, condition_operator, condition_value,
+                       created_by, created_at, disabled_at,
+                       (SELECT COUNT(*)
+                        FROM redeem_code_claims AS claims
+                        WHERE claims.code = redeem_codes.code) AS used_count
+                FROM redeem_codes
+                ORDER BY created_at DESC, code ASC
+                LIMIT ?
+                """,
+                (max(1, min(int(limit), 200)),),
+            ).fetchall()
+        return [
+            {
+                "code": str(row[0]),
+                "currency": str(row[1]),
+                "amount": int(row[2]),
+                "max_redemptions": int(row[3]),
+                "condition_field": str(row[4]) if row[4] is not None else None,
+                "condition_operator": str(row[5]) if row[5] is not None else None,
+                "condition_value": int(row[6]) if row[6] is not None else None,
+                "created_by": str(row[7]),
+                "created_at": int(row[8]),
+                "disabled_at": int(row[9]) if row[9] is not None else None,
+                "used_count": int(row[10]),
+            }
+            for row in rows
+        ]
 
     @staticmethod
     def _purge_economy_currency_logs(
