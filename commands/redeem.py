@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import re
 from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
 
@@ -19,8 +20,9 @@ CODE_ARGUMENT_PATTERN = re.compile(
 )
 CONDITION_PATTERN = re.compile(
     r"^(?P<field>[a-zA-Z_一-龥]+)\s*(?P<operator>==|=|>=|<=|>|<)\s*"
-    r"(?P<value>-?\d+)$"
+    r"(?P<value>\S+)$"
 )
+DATE_VALUE_PATTERN = re.compile(r"^(?P<year>\d{4})-(?P<month>\d{1,2})-(?P<day>\d{1,2})$")
 
 CURRENCY_ALIASES = {
     "coin": "fumao_coins",
@@ -52,6 +54,33 @@ CONDITION_FIELDS = {
     "level": "level",
     "lv": "level",
     "等級": "level",
+    "users": "redeem_users",
+    "user": "redeem_users",
+    "people": "redeem_users",
+    "user_count": "redeem_users",
+    "人數": "redeem_users",
+    "總人數": "redeem_users",
+    "uses": "redeem_uses",
+    "use": "redeem_uses",
+    "redemptions": "redeem_uses",
+    "redeemed": "redeem_uses",
+    "redeem_count": "redeem_uses",
+    "total_uses": "redeem_uses",
+    "兌換次數": "redeem_uses",
+    "總兌換次數": "redeem_uses",
+    "date": "redeem_date",
+    "day": "redeem_date",
+    "日期": "redeem_date",
+    "限定日期": "redeem_date",
+}
+CONDITION_LABELS = {
+    "fumao_coins": "coin",
+    "crystals": "crystal",
+    "grace": "grace",
+    "level": "level",
+    "redeem_users": "users",
+    "redeem_uses": "uses",
+    "redeem_date": "date",
 }
 CURRENCY_LABELS = {
     "fumao_coins": "芙帽幣",
@@ -68,7 +97,14 @@ class RedeemCondition:
 
     @property
     def text(self) -> str:
-        return f"{self.field}{self.operator}{self.value}"
+        if self.field == "redeem_date":
+            raw_date = f"{self.value:08d}"
+            value_text = (
+                f"{raw_date[:4]}-{raw_date[4:6]}-{raw_date[6:]}"
+            )
+        else:
+            value_text = str(self.value)
+        return f"{CONDITION_LABELS.get(self.field, self.field)}{self.operator}{value_text}"
 
 
 @dataclass(frozen=True)
@@ -123,14 +159,34 @@ def parse_condition(value: str) -> RedeemCondition:
     match = CONDITION_PATTERN.fullmatch(normalized)
     if match is None:
         raise ValueError(
-            "條件格式錯誤，請使用例如 `coin<100000`、`crystal>=10` 或 `level>=5`。"
+            "條件格式錯誤，請使用例如 `coin<100000`、`crystal>=10`、"
+            "`level>=5` 或 `users<100`。"
         )
     field = CONDITION_FIELDS.get(match.group("field").casefold())
     if field is None:
-        raise ValueError("條件欄位只能是 coin、crystal、grace 或 level。")
-    value = int(match.group("value"))
-    if abs(value) > MAX_REDEEM_AMOUNT:
-        raise ValueError("條件數值超出允許範圍。")
+        raise ValueError(
+            "條件欄位只能是 coin、crystal、grace、level、users、uses 或 date。"
+        )
+    raw_value = match.group("value")
+    if field == "redeem_date":
+        date_match = DATE_VALUE_PATTERN.fullmatch(raw_value)
+        if date_match is None:
+            raise ValueError("日期條件請使用 `date<=2026-12-31` 這種 YYYY-MM-DD 格式。")
+        try:
+            parsed_date = datetime(
+                int(date_match.group("year")),
+                int(date_match.group("month")),
+                int(date_match.group("day")),
+            )
+        except ValueError as error:
+            raise ValueError("日期條件不是有效日期，請使用 YYYY-MM-DD 格式。") from error
+        value = int(parsed_date.strftime("%Y%m%d"))
+    else:
+        if re.fullmatch(r"-?\d+", raw_value) is None:
+            raise ValueError("數值條件必須使用整數；日期請使用 `date<=YYYY-MM-DD`。")
+        value = int(raw_value)
+        if abs(value) > MAX_REDEEM_AMOUNT:
+            raise ValueError("條件數值超出允許範圍。")
     operator = match.group("operator")
     if operator == "=":
         operator = "=="
@@ -147,13 +203,30 @@ def _condition_text(result: dict[str, Any]) -> str:
         "crystals": "crystal",
         "grace": "grace",
         "level": "level",
+        "redeem_users": "users",
+        "redeem_uses": "uses",
+        "redeem_date": "date",
     }
     field = result.get("condition_field")
     operator = result.get("condition_operator")
     value = result.get("condition_value")
     if field is None or operator is None or value is None:
         return "未知條件"
-    return f"{field_labels.get(str(field), field)}{operator}{int(value)}"
+    numeric_value = int(value)
+    if field == "redeem_date":
+        raw_date = f"{numeric_value:08d}"
+        value_text = f"{raw_date[:4]}-{raw_date[4:6]}-{raw_date[6:]}"
+    else:
+        value_text = f"{numeric_value}"
+    return f"{field_labels.get(str(field), field)}{operator}{value_text}"
+
+
+def _condition_value_text(field: str | None, value: Any) -> str:
+    numeric_value = int(value)
+    if field == "redeem_date":
+        raw_date = f"{numeric_value:08d}"
+        return f"{raw_date[:4]}-{raw_date[4:6]}-{raw_date[6:]}"
+    return f"{numeric_value:,}"
 
 
 def redeem_result_text(result: dict[str, Any]) -> str:
@@ -164,8 +237,11 @@ def redeem_result_text(result: dict[str, Any]) -> str:
             f"✅ 兌換成功！獲得 **{int(result['amount']):,}** {currency}\n"
             f"目前餘額：**{int(result['balance']):,}** {currency}"
         )
-    if status == "already_redeemed":
-        return "你已經兌換過這個兌換碼。每個使用者每個兌換碼只能兌換一次。"
+    if status == "user_limit":
+        return (
+            "你已達到這個兌換碼的個人使用次數上限："
+            f"{int(result['max_redemptions']):,} 次。"
+        )
     if status == "not_found":
         return "找不到這個兌換碼。"
     if status == "disabled":
@@ -175,7 +251,7 @@ def redeem_result_text(result: dict[str, Any]) -> str:
     if status == "condition_failed":
         return (
             f"不符合兌換條件：`{_condition_text(result)}`"
-            f"（你目前的數值是 {int(result['current_value']):,}）。"
+            f"（你目前的數值是 {_condition_value_text(result.get('condition_field'), result['current_value'])}）。"
         )
     if status == "balance_overflow":
         return "兌換失敗：你的帳戶餘額已達上限，無法再發放。"
@@ -197,7 +273,7 @@ def register_redeem(
         try:
             normalized_code = parse_redeem_code(code)
         except ValueError as error:
-            await interaction.response.send_message(str(error), ephemeral=True)
+            await interaction.response.send_message(str(error))
             return
 
         result = await asyncio.to_thread(
@@ -207,5 +283,4 @@ def register_redeem(
         )
         await interaction.response.send_message(
             redeem_result_text(result),
-            ephemeral=True,
         )

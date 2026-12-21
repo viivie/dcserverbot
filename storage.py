@@ -7,6 +7,7 @@ import random
 import sqlite3
 import threading
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
@@ -14,6 +15,7 @@ from commands.worship import next_streak, taipei_today
 
 ECONOMY_LOG_RETENTION_MS = 3 * 24 * 60 * 60 * 1000
 SQLITE_INTEGER_MAX = 9_223_372_036_854_775_807
+TAIPEI = timezone(timedelta(hours=8), name="UTC+8")
 LEGACY_COMBAT_TABLES = (
     "pvp_profiles",
     "pvp_artifacts",
@@ -104,6 +106,7 @@ class WorshipStore:
                     code TEXT NOT NULL,
                     user_id TEXT NOT NULL,
                     redeemed_at INTEGER NOT NULL,
+                    redeemed_count INTEGER NOT NULL DEFAULT 1,
                     PRIMARY KEY (code, user_id),
                     FOREIGN KEY (code) REFERENCES redeem_codes(code)
                 );
@@ -242,6 +245,14 @@ class WorshipStore:
             if "created_at" not in columns:
                 connection.execute(
                     "ALTER TABLE deleted_messages ADD COLUMN created_at INTEGER NOT NULL DEFAULT 0"
+                )
+            redeem_claim_columns = {
+                row[1]
+                for row in connection.execute("PRAGMA table_info(redeem_code_claims)")
+            }
+            if "redeemed_count" not in redeem_claim_columns:
+                connection.execute(
+                    "ALTER TABLE redeem_code_claims ADD COLUMN redeemed_count INTEGER NOT NULL DEFAULT 1"
                 )
             bet_columns = {
                 row[1]
@@ -516,9 +527,9 @@ class WorshipStore:
     ) -> None:
         """Create a redeem code with an optional account condition.
 
-        ``max_redemptions`` is the total number of successful uses across all
-        users.  ``-1`` means unlimited.  Each user is still limited to one use
-        of the same code by ``redeem_code_claims``.
+        ``max_redemptions`` is the number of successful uses allowed per user.
+        ``-1`` means unlimited.  Conditions can separately limit the total
+        number of users or total successful uses.
         """
         currency_columns = {
             "fumao_coins": "fumao_coins",
@@ -533,7 +544,15 @@ class WorshipStore:
         max_redemptions = int(max_redemptions)
         if max_redemptions == 0 or max_redemptions < -1 or max_redemptions > 9_000_000_000_000_000_000:
             raise ValueError("可兌換次數只能是 -1 或正整數。")
-        valid_condition_fields = {"fumao_coins", "crystals", "grace", "level"}
+        valid_condition_fields = {
+            "fumao_coins",
+            "crystals",
+            "grace",
+            "level",
+            "redeem_users",
+            "redeem_uses",
+            "redeem_date",
+        }
         if condition_field is None:
             if condition_operator is not None or condition_value is not None:
                 raise ValueError("兌換條件資料不完整。")
@@ -629,35 +648,46 @@ class WorshipStore:
             if row[7] is not None:
                 return {"status": "disabled", "code": code_value}
 
-            already_claimed = connection.execute(
+            claim_row = connection.execute(
                 """
-                SELECT 1
+                SELECT redeemed_count
                 FROM redeem_code_claims
                 WHERE code = ? AND user_id = ?
                 """,
                 (code_value, str(user_id)),
             ).fetchone()
-            if already_claimed is not None:
-                return {"status": "already_redeemed", "code": code_value}
-
-            used_count = int(
-                connection.execute(
-                    "SELECT COUNT(*) FROM redeem_code_claims WHERE code = ?",
-                    (code_value,),
-                ).fetchone()[0]
-            )
-            if max_redemptions != -1 and used_count >= max_redemptions:
+            user_redeemed_count = int(claim_row[0]) if claim_row is not None else 0
+            if max_redemptions != -1 and user_redeemed_count >= max_redemptions:
                 return {
-                    "status": "exhausted",
+                    "status": "user_limit",
                     "code": code_value,
                     "max_redemptions": max_redemptions,
-                    "used_count": used_count,
+                    "user_redeemed_count": user_redeemed_count,
                 }
 
+            total_people, total_uses = connection.execute(
+                """
+                SELECT COUNT(*), COALESCE(SUM(redeemed_count), 0)
+                FROM redeem_code_claims
+                WHERE code = ?
+                """,
+                (code_value,),
+            ).fetchone()
+            total_people = int(total_people)
+            total_uses = int(total_uses)
+
             account = self._select_economy_account(connection, str(user_id))
+            condition_values = dict(account)
+            condition_values.update(
+                {
+                    "redeem_users": total_people,
+                    "redeem_uses": total_uses,
+                    "redeem_date": int(datetime.now(TAIPEI).strftime("%Y%m%d")),
+                }
+            )
             if condition_field is not None and condition_operator is not None and condition_value is not None:
                 matched, current_value = self._redeem_condition_matches(
-                    account,
+                    condition_values,
                     condition_field,
                     condition_operator,
                     condition_value,
@@ -678,13 +708,24 @@ class WorshipStore:
             if int(account[currency]) > 9_223_372_036_854_775_807 - amount:
                 return {"status": "balance_overflow", "code": code_value}
 
-            connection.execute(
-                """
-                INSERT INTO redeem_code_claims(code, user_id, redeemed_at)
-                VALUES (?, ?, ?)
-                """,
-                (code_value, str(user_id), current_ms),
-            )
+            if claim_row is None:
+                connection.execute(
+                    """
+                    INSERT INTO redeem_code_claims(
+                        code, user_id, redeemed_at, redeemed_count
+                    ) VALUES (?, ?, ?, 1)
+                    """,
+                    (code_value, str(user_id), current_ms),
+                )
+            else:
+                connection.execute(
+                    """
+                    UPDATE redeem_code_claims
+                    SET redeemed_at = ?, redeemed_count = redeemed_count + 1
+                    WHERE code = ? AND user_id = ?
+                    """,
+                    (current_ms, code_value, str(user_id)),
+                )
             connection.execute(
                 f"UPDATE economy_accounts SET {column} = {column} + ? WHERE user_id = ?",
                 (amount, str(user_id)),
@@ -705,7 +746,9 @@ class WorshipStore:
                 "amount": amount,
                 "balance": int(account[currency]),
                 "max_redemptions": max_redemptions,
-                "used_count": used_count + 1,
+                "user_redeemed_count": user_redeemed_count + 1,
+                "total_people": total_people + (1 if claim_row is None else 0),
+                "total_uses": total_uses + 1,
             }
 
     def list_redeem_codes(self, limit: int = 50) -> list[dict[str, Any]]:
@@ -715,9 +758,12 @@ class WorshipStore:
                 SELECT code, currency, amount, max_redemptions,
                        condition_field, condition_operator, condition_value,
                        created_by, created_at, disabled_at,
+                       (SELECT COALESCE(SUM(redeemed_count), 0)
+                        FROM redeem_code_claims AS claims
+                        WHERE claims.code = redeem_codes.code) AS total_uses,
                        (SELECT COUNT(*)
                         FROM redeem_code_claims AS claims
-                        WHERE claims.code = redeem_codes.code) AS used_count
+                        WHERE claims.code = redeem_codes.code) AS total_people
                 FROM redeem_codes
                 ORDER BY created_at DESC, code ASC
                 LIMIT ?
@@ -736,10 +782,67 @@ class WorshipStore:
                 "created_by": str(row[7]),
                 "created_at": int(row[8]),
                 "disabled_at": int(row[9]) if row[9] is not None else None,
+                "total_uses": int(row[10]),
                 "used_count": int(row[10]),
+                "total_people": int(row[11]),
             }
             for row in rows
         ]
+
+    def delete_redeem_code(self, code: str) -> bool:
+        normalized_code = str(code).strip().upper()
+        with self.lock, self._connect() as connection:
+            exists = connection.execute(
+                "SELECT 1 FROM redeem_codes WHERE code = ?",
+                (normalized_code,),
+            ).fetchone()
+            if exists is None:
+                return False
+            connection.execute(
+                "DELETE FROM redeem_code_claims WHERE code = ?",
+                (normalized_code,),
+            )
+            connection.execute(
+                "DELETE FROM redeem_codes WHERE code = ?",
+                (normalized_code,),
+            )
+            return True
+
+    def redeem_code_users(
+        self,
+        code: str,
+        limit: int = 100,
+    ) -> dict[str, Any]:
+        normalized_code = str(code).strip().upper()
+        with self.lock, self._connect() as connection:
+            code_row = connection.execute(
+                "SELECT code FROM redeem_codes WHERE code = ?",
+                (normalized_code,),
+            ).fetchone()
+            if code_row is None:
+                return {"exists": False, "code": normalized_code, "users": []}
+            rows = connection.execute(
+                """
+                SELECT user_id, redeemed_count, redeemed_at
+                FROM redeem_code_claims
+                WHERE code = ?
+                ORDER BY redeemed_at DESC, user_id ASC
+                LIMIT ?
+                """,
+                (normalized_code, max(1, min(int(limit), 500))),
+            ).fetchall()
+        return {
+            "exists": True,
+            "code": normalized_code,
+            "users": [
+                {
+                    "user_id": str(row[0]),
+                    "redeemed_count": int(row[1]),
+                    "redeemed_at": int(row[2]),
+                }
+                for row in rows
+            ],
+        }
 
     @staticmethod
     def _purge_economy_currency_logs(

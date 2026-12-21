@@ -41,7 +41,7 @@ USER_MENTION_PATTERN = re.compile(r"^<@!?(\d{17,20})>$")
 ROLE_MENTION_PATTERN = re.compile(r"^<@&(\d{17,20})>$")
 BUTTON_PATTERN = re.compile(r"^\s*(\d+)\s+(\d+)\s*$", re.IGNORECASE)
 GIVE_FORCE_WORDS = frozenset({"force", "forced", "強制", "直接"})
-PERMISSION_COMMANDS = frozenset({"say", "button", "snipe", "react", "delete", "give", "give_role", "id", "response", "create-bet", "ban-bet", "start-bet", "stop-bet", "resolve-bet", "log", "nickname", "mute", "code-add", "code-list"})
+PERMISSION_COMMANDS = frozenset({"say", "button", "snipe", "react", "delete", "give", "give_role", "id", "response", "create-bet", "ban-bet", "start-bet", "stop-bet", "resolve-bet", "log", "nickname", "mute", "code", "code-add", "code-list", "code-delete", "code-users"})
 OWNER_ONLY_COMMANDS = frozenset({"admin", "grant", "revoke", "perms", "sql"})
 SNIPE_ALIASES = frozenset({"snipe", "deleted"})
 MONEY_LOG_ALIASES = frozenset({"log", "money-log", "moneylog"})
@@ -70,13 +70,25 @@ COMMAND_INFO = {
         "直接發放芙帽幣、水晶或神恩給指定使用者，也可發給所有已建立經濟帳戶的使用者。",
         "&give 使用者ID 貨幣種類 數量（全部：&give all 貨幣種類 數量）",
     ),
+    "code": (
+        "管理兌換碼：建立、刪除、查看列表，以及查看誰使用過某個兌換碼；可使用 coin、crystal、grace、level、users、uses、date 條件。",
+        "&code create|delete|list|log ...",
+    ),
     "code-add": (
-        "新增兌換碼，可設定帳戶條件與總可兌換次數。",
-        "&code-add CODE 幣別 數量 [```條件```] [可兌換次數]",
+        "新增兌換碼（相容指令；建議使用 &code create）。",
+        "&code-add CODE 幣別 數量 [```條件```] [每人可兌換次數]",
     ),
     "code-list": (
-        "以私人訊息查看兌換碼、使用次數與剩餘次數。",
+        "查看兌換碼列表（相容指令；建議使用 &code list）。",
         "&code-list",
+    ),
+    "code-delete": (
+        "刪除兌換碼與相關使用紀錄。",
+        "&code delete CODE",
+    ),
+    "code-users": (
+        "以私人訊息查看使用過某個兌換碼的使用者。",
+        "&code log CODE",
     ),
     "create-bet": (
         "以私人表單建立賭盤，可套用模板並選擇是否立即開放下注。",
@@ -142,6 +154,10 @@ def _canonical_command(command: str) -> str:
         return "code-add"
     if command in {"codes", "codelist", "code-listing"}:
         return "code-list"
+    if command in {"code-log", "code-users-list", "code-redeemers"}:
+        return "code-users"
+    if command in {"code-remove", "code-del"}:
+        return "code-delete"
     return command
 
 
@@ -178,16 +194,21 @@ def _parse_prefix(content: str) -> tuple[str, str, bool, bool] | None:
 
 def _help_text(store: Any, user_id: str, is_owner: bool) -> str:
     if is_owner:
-        commands = ["help", "say", "button", "react", "snipe", "delete", "give", "code-add", "code-list", "give_role", "nickname", "mute", "create-bet", "ban-bet", "start-bet", "stop-bet", "resolve-bet", "log", "id", "response", "sql", "grant", "revoke", "perms", "admin"]
+        commands = ["help", "say", "button", "react", "snipe", "delete", "give", "code", "give_role", "nickname", "mute", "create-bet", "ban-bet", "start-bet", "stop-bet", "resolve-bet", "log", "id", "response", "sql", "grant", "revoke", "perms", "admin"]
     else:
         commands = ["help"] + [
-            command for command in ("say", "button", "react", "snipe", "delete", "give", "code-add", "code-list", "give_role", "nickname", "mute", "create-bet", "ban-bet", "start-bet", "stop-bet", "resolve-bet", "log", "id", "response")
+            command for command in ("say", "button", "react", "snipe", "delete", "give", "code", "give_role", "nickname", "mute", "create-bet", "ban-bet", "start-bet", "stop-bet", "resolve-bet", "log", "id", "response")
             if (
                 store.has_prefix_command(user_id, command)
                 or command == "log"
                 and store.has_prefix_command(user_id, "money-log")
                 or command == "ban-bet"
                 and store.has_prefix_command(user_id, "prohibit")
+                or command == "code"
+                and any(
+                    store.has_prefix_command(user_id, name)
+                    for name in ("code", "code-add", "code-list", "code-delete", "code-users")
+                )
             )
         ]
 
@@ -209,6 +230,11 @@ def _has_permission(store: Any, user_id: str, command: str) -> bool:
         return bool(store.list_prefix_commands(user_id))
     if command in OWNER_ONLY_COMMANDS:
         return False
+    if command in {"code", "code-add", "code-list", "code-delete", "code-users"}:
+        return any(
+            store.has_prefix_command(user_id, name)
+            for name in ("code", "code-add", "code-list", "code-delete", "code-users")
+        )
     if command == "log":
         return store.has_prefix_command(user_id, "log") or store.has_prefix_command(
             user_id, "money-log"
@@ -328,22 +354,31 @@ def _redeem_condition_text(record: dict[str, Any]) -> str:
         "crystals": "crystal",
         "grace": "grace",
         "level": "level",
+        "redeem_users": "users",
+        "redeem_uses": "uses",
+        "redeem_date": "date",
     }
     field = record.get("condition_field")
     operator = record.get("condition_operator")
     value = record.get("condition_value")
     if field is None or operator is None or value is None:
         return "無條件"
-    return f"{field_labels.get(str(field), field)}{operator}{int(value)}"
+    numeric_value = int(value)
+    if field == "redeem_date":
+        raw_date = f"{numeric_value:08d}"
+        value_text = f"{raw_date[:4]}-{raw_date[4:6]}-{raw_date[6:]}"
+    else:
+        value_text = str(numeric_value)
+    return f"{field_labels.get(str(field), field)}{operator}{value_text}"
 
 
 def _redeem_limit_text(record: dict[str, Any]) -> str:
-    used = int(record.get("used_count", 0))
+    total_uses = int(record.get("total_uses", record.get("used_count", 0)))
+    total_people = int(record.get("total_people", 0))
     maximum = int(record.get("max_redemptions", 1))
     if maximum == -1:
-        return f"已用 {used} 次／不限"
-    remaining = max(0, maximum - used)
-    return f"已用 {used}/{maximum} 次，剩餘 {remaining} 次"
+        return f"每人不限次｜總兌換 {total_uses} 次／{total_people} 人"
+    return f"每人上限 {maximum} 次｜總兌換 {total_uses} 次／{total_people} 人"
 
 
 async def handle_admin_message(
@@ -372,6 +407,38 @@ async def handle_admin_message(
         if command == "help":
             await message.author.send(_help_text(store, user_id, is_owner))
             return True
+
+        if command == "code":
+            values = arguments.strip().split(maxsplit=1)
+            subcommand = values[0].casefold() if values else "help"
+            subarguments = values[1] if len(values) == 2 else ""
+            subcommand_aliases = {
+                "create": "code-add",
+                "add": "code-add",
+                "new": "code-add",
+                "delete": "code-delete",
+                "remove": "code-delete",
+                "del": "code-delete",
+                "list": "code-list",
+                "log": "code-users",
+                "users": "code-users",
+                "redeemers": "code-users",
+            }
+            command = subcommand_aliases.get(subcommand, "")
+            arguments = subarguments
+            if not command:
+                await message.author.send(
+                    "兌換碼管理用法：\n"
+                    "`&code create CODE 幣別 數量 [```條件```] [每人可兌換次數]`\n"
+                    "`&code delete CODE`\n"
+                    "`&code list`\n"
+                    "`&code log CODE`\n\n"
+                    "條件欄位：`coin`、`crystal`、`grace`、`level`、"
+                    "`users`（已兌換人數）、`uses`（總兌換次數）、"
+                    "`date`（UTC+8 日期）。\n"
+                    "例：`date<=2026-12-31`、`users<100`、`coin<100000`。"
+                )
+                return True
 
         if command == "code-add":
             try:
@@ -407,7 +474,7 @@ async def handle_admin_message(
                 f"Code：`{definition.code}`\n"
                 f"發放：**{definition.amount:,}** {redeem_currency_label(definition.currency)}\n"
                 f"條件：`{condition.text if condition is not None else '無條件'}`\n"
-                f"可兌換次數：{max_text}"
+                f"每人可兌換次數：{max_text}"
             )
             return True
 
@@ -450,6 +517,66 @@ async def handle_admin_message(
             except discord.Forbidden:
                 await message.channel.send(
                     "無法傳送兌換碼列表私訊，請先開啟接收伺服器成員私訊。",
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+            return True
+
+        if command == "code-delete":
+            code = arguments.strip().upper()
+            if not code:
+                await message.author.send("用法：&code delete CODE")
+                return True
+            deleted = await _run_in_thread(store.delete_redeem_code, code)
+            await message.author.send(
+                f"✅ 已刪除兌換碼 `{code}`。"
+                if deleted
+                else f"找不到兌換碼 `{code}`。"
+            )
+            return True
+
+        if command == "code-users":
+            code = arguments.strip().upper()
+            if not code:
+                await message.author.send("用法：&code log CODE")
+                return True
+            result = await _run_in_thread(store.redeem_code_users, code, 500)
+            if not result["exists"]:
+                await message.author.send(f"找不到兌換碼 `{code}`。")
+                return True
+            users = result["users"]
+            if not users:
+                await message.author.send(f"兌換碼 `{code}` 尚未被使用。")
+                return True
+
+            lines = [f"兌換碼 `{code}` 使用者列表（最多 500 人）", ""]
+            for index, record in enumerate(users, start=1):
+                redeemed_at = datetime.fromtimestamp(
+                    int(record["redeemed_at"]) / 1000,
+                    tz=timezone.utc,
+                ).astimezone(UTC_PLUS_8).strftime("%Y-%m-%d %H:%M")
+                lines.append(
+                    f"{index}. <@{record['user_id']}> (`{record['user_id']}`)｜"
+                    f"使用 {int(record['redeemed_count']):,} 次｜最後：{redeemed_at}"
+                )
+
+            chunks: list[str] = []
+            current = ""
+            for line in lines:
+                if current and len(current) + len(line) + 1 > 1900:
+                    chunks.append(current)
+                    current = ""
+                current = f"{current}\n{line}" if current else line
+            if current:
+                chunks.append(current)
+            try:
+                for chunk in chunks:
+                    await message.author.send(
+                        chunk,
+                        allowed_mentions=discord.AllowedMentions.none(),
+                    )
+            except discord.Forbidden:
+                await message.channel.send(
+                    "無法傳送兌換碼使用者列表私訊，請先開啟接收伺服器成員私訊。",
                     allowed_mentions=discord.AllowedMentions.none(),
                 )
             return True
@@ -1535,7 +1662,7 @@ async def _handle_permission_command(
         available_commands = (
             "say", "button", "react", "snipe", "delete", "give", "give_role",
             "nickname", "mute", "create-bet", "ban-bet", "start-bet", "stop-bet",
-            "resolve-bet", "log", "id", "response", "code-add", "code-list",
+            "resolve-bet", "log", "id", "response", "code", "code-delete", "code-users",
         )
         await message.author.send(
             "不可授權的指令："
