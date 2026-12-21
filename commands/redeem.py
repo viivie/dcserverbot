@@ -25,7 +25,7 @@ CONDITION_PATTERN = re.compile(
 DATE_VALUE_PATTERN = re.compile(r"^(?P<year>\d{4})-(?P<month>\d{1,2})-(?P<day>\d{1,2})$")
 TIMES_PATTERN = re.compile(
     r"(?:^|\s)(?:times|count|limit|per_user|peruser|每人次數|單人次數)"
-    r"\s*=\s*(?P<value>-?\d+)\s*$",
+    r"\s*=\s*(?P<value>-?\d+)(?=\s|$)",
     re.IGNORECASE,
 )
 
@@ -125,7 +125,7 @@ def parse_code_add_arguments(arguments: str) -> RedeemCodeDefinition:
     match = CODE_ARGUMENT_PATTERN.fullmatch(arguments.strip())
     if match is None:
         raise ValueError(
-            "用法：&code create CODE 幣別 數量 ```條件 times=每人次數```，例如 "
+            "用法：&code create CODE 幣別 數量 ```條件（可含 times=每人次數）```，例如 "
             "`&code create WELCOME100 coin 100 ```coin<100000 times=3````。"
         )
 
@@ -198,12 +198,18 @@ def parse_condition_block(
     raw_condition: str | None,
     legacy_max_redemptions: str | None = None,
 ) -> tuple[RedeemCondition | None, int]:
-    """Parse an optional account condition and trailing per-user ``times=``."""
+    """Parse an optional account condition and per-user ``times=`` value."""
     condition_text = raw_condition.strip() if raw_condition is not None else ""
-    times_match = TIMES_PATTERN.search(condition_text) if condition_text else None
-    if times_match is not None:
+    times_matches = list(TIMES_PATTERN.finditer(condition_text)) if condition_text else []
+    if len(times_matches) > 1:
+        raise ValueError("每個條件區塊只能設定一個 `times=數字`。")
+    if times_matches:
+        times_match = times_matches[0]
         max_redemptions = int(times_match.group("value"))
-        condition_text = condition_text[: times_match.start()].strip()
+        condition_text = (
+            condition_text[: times_match.start()]
+            + condition_text[times_match.end() :]
+        ).strip()
         if legacy_max_redemptions is not None:
             raise ValueError("每人次數請放在條件區塊最後的 `times=數字`，不要重複設定。")
     elif legacy_max_redemptions is not None:

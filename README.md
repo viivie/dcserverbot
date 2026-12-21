@@ -42,11 +42,11 @@ python bot.py gateway
 - &mute @使用者,@使用者 開始時間-結束時間：在指定時間範圍暫時禁言最多 20 位成員，例如 `&mute @A,@B 20:00-21:00`；也支援 `20:00:21:00` 與完整日期時間
 - &give 使用者ID 貨幣種類 數量：直接增加或扣除芙帽幣、水晶或神恩；正數為增加、負數為扣除。使用 `&give all 貨幣種類 數量` 可套用到所有已建立經濟帳戶的使用者
 - `/兌換 code`：使用兌換碼領取貨幣；依 Code 設定限制每位使用者可兌換次數
-- &code create CODE 幣別 數量 ```條件 times=每人次數```：新增兌換碼。`times=` 放在條件區塊最後，省略時為 1，填 `times=-1` 代表每人不限次數；例如 `&code create WELCOME coin 1000 ```coin<100000 times=5````
+- &code create CODE 幣別 數量 ```條件（可含 times=每人次數）```：新增兌換碼。`times=` 放在條件區塊內即可，省略時為 1，填 `times=-1` 代表每人不限次數；例如 `&code create WELCOME coin 1000 ```coin<100000 times=5````
 - &code delete CODE：刪除兌換碼與使用紀錄
 - &code list：以私人訊息查看兌換碼列表、條件、總兌換次數與總人數
 - &code log CODE：以私人訊息查看使用過該兌換碼的使用者與每人使用次數
-- 兌換碼條件支援 `coin`、`crystal`、`grace`、`level`、`users`（總兌換人數）、`uses`（總兌換次數）與 `date`（UTC+8 日期），例如 `users<100 times=3`、`uses<500 times=1`、`date<=2026-12-31 times=-1`
+- 兌換碼條件支援 `coin`、`crystal`、`grace`、`level`、`users`（總兌換人數）、`uses`（總兌換次數）與 `date`（UTC+8 日期），例如 `users<100 times=3`、`times=1 uses<500`、`date<=2026-12-31 times=-1`
 - &create-bet [模板編號] [需要之後 start-bet 的任意文字]：在目前頻道發送建立賭盤表單按鈕；可用模板 `1`（自訂賭盤，預設 5 分鐘）、`2`（勝負預測）、`3`（二選一賭盤），按鈕後以私人表單填寫時間、標題、內容、狀況與倍率。內容可留空，時間支援 `10s`、`1m30s`、`2h`、`1d`，狀況格式為 `aaa:2,bbb:2`
 - 省略第二參數代表建立後立即開放下注；第二參數只要有任何文字，就代表先建立但不開放下注，之後使用 `&start-bet 訊息ID` 才會開放
 - &start-bet [訊息ID]：開放尚未開始下注的賭盤，並編輯原賭盤卡片加入下注按鈕；省略訊息 ID 時會使用目前頻道最新建立的賭盤

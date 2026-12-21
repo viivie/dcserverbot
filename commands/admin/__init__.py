@@ -72,11 +72,11 @@ COMMAND_INFO = {
     ),
     "code": (
         "管理兌換碼：建立、刪除、查看列表，以及查看誰使用過某個兌換碼；可使用 coin、crystal、grace、level、users、uses、date 條件。",
-        "&code create CODE 幣別 數量 ```條件 times=每人次數```",
+        "&code create CODE 幣別 數量 ```條件（可含 times=每人次數）```",
     ),
     "code-add": (
         "新增兌換碼（相容指令；建議使用 &code create）。",
-        "&code-add CODE 幣別 數量 ```條件 times=每人次數```",
+        "&code-add CODE 幣別 數量 ```條件（可含 times=每人次數）```",
     ),
     "code-list": (
         "查看兌換碼列表（相容指令；建議使用 &code list）。",
@@ -429,14 +429,14 @@ async def handle_admin_message(
             if not command:
                 await message.author.send(
                     "兌換碼管理用法：\n"
-                    "`&code create CODE 幣別 數量 ```條件 times=每人次數``` `\n"
+                    "`&code create CODE 幣別 數量 ```條件（可含 times=每人次數）``` `\n"
                     "`&code delete CODE`\n"
                     "`&code list`\n"
                     "`&code log CODE`\n\n"
                     "條件欄位：`coin`、`crystal`、`grace`、`level`、"
                     "`users`（已兌換人數）、`uses`（總兌換次數）、"
-                    "`date`（UTC+8 日期）；每人次數用最後的 `times=數字`。\n"
-                    "例：`users<100 times=3`、`date<=2026-12-31 times=-1`、"
+                    "`date`（UTC+8 日期）；每人次數可在條件區塊內寫 `times=數字`。\n"
+                    "例：`users<100 times=3`、`times=-1 date<=2026-12-31`、"
                     "無其他條件時使用 `times=3`。"
                 )
                 return True
