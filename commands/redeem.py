@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import asyncio
 import re
 from dataclasses import dataclass
+from typing import Any
 
 
 MAX_REDEEM_AMOUNT = 9_000_000_000_000_000_000
@@ -137,3 +139,73 @@ def parse_condition(value: str) -> RedeemCondition:
 
 def currency_label(currency: str) -> str:
     return CURRENCY_LABELS.get(currency, currency)
+
+
+def _condition_text(result: dict[str, Any]) -> str:
+    field_labels = {
+        "fumao_coins": "coin",
+        "crystals": "crystal",
+        "grace": "grace",
+        "level": "level",
+    }
+    field = result.get("condition_field")
+    operator = result.get("condition_operator")
+    value = result.get("condition_value")
+    if field is None or operator is None or value is None:
+        return "未知條件"
+    return f"{field_labels.get(str(field), field)}{operator}{int(value)}"
+
+
+def redeem_result_text(result: dict[str, Any]) -> str:
+    status = result.get("status")
+    if status == "redeemed":
+        currency = currency_label(str(result["currency"]))
+        return (
+            f"✅ 兌換成功！獲得 **{int(result['amount']):,}** {currency}\n"
+            f"目前餘額：**{int(result['balance']):,}** {currency}"
+        )
+    if status == "already_redeemed":
+        return "你已經兌換過這個兌換碼。每個使用者每個兌換碼只能兌換一次。"
+    if status == "not_found":
+        return "找不到這個兌換碼。"
+    if status == "disabled":
+        return "這個兌換碼已停用。"
+    if status == "exhausted":
+        return "這個兌換碼的可兌換次數已用完。"
+    if status == "condition_failed":
+        return (
+            f"不符合兌換條件：`{_condition_text(result)}`"
+            f"（你目前的數值是 {int(result['current_value']):,}）。"
+        )
+    if status == "balance_overflow":
+        return "兌換失敗：你的帳戶餘額已達上限，無法再發放。"
+    return "兌換碼資料無效，請通知管理員。"
+
+
+def register_redeem(
+    tree: Any,
+    discord_module: Any,
+    app_commands: Any,
+    context: Any,
+) -> None:
+    """Register the /兌換 slash command."""
+
+    @tree.command(name="兌換", description="使用兌換碼領取貨幣")
+    @app_commands.guild_only()
+    @app_commands.describe(code="要使用的兌換碼")
+    async def redeem(interaction: Any, code: str) -> None:
+        try:
+            normalized_code = parse_redeem_code(code)
+        except ValueError as error:
+            await interaction.response.send_message(str(error), ephemeral=True)
+            return
+
+        result = await asyncio.to_thread(
+            context.store.redeem_code,
+            normalized_code,
+            str(interaction.user.id),
+        )
+        await interaction.response.send_message(
+            redeem_result_text(result),
+            ephemeral=True,
+        )
