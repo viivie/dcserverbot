@@ -23,6 +23,11 @@ CONDITION_PATTERN = re.compile(
     r"(?P<value>\S+)$"
 )
 DATE_VALUE_PATTERN = re.compile(r"^(?P<year>\d{4})-(?P<month>\d{1,2})-(?P<day>\d{1,2})$")
+TIMES_PATTERN = re.compile(
+    r"(?:^|\s)(?:times|count|limit|per_user|peruser|每人次數|單人次數)"
+    r"\s*=\s*(?P<value>-?\d+)\s*$",
+    re.IGNORECASE,
+)
 
 CURRENCY_ALIASES = {
     "coin": "fumao_coins",
@@ -120,8 +125,8 @@ def parse_code_add_arguments(arguments: str) -> RedeemCodeDefinition:
     match = CODE_ARGUMENT_PATTERN.fullmatch(arguments.strip())
     if match is None:
         raise ValueError(
-            "用法：&code-add CODE 幣別 數量 [```條件```] [可兌換次數]，例如 "
-            "`&code-add WELCOME100 coin 100 ```coin<100000``` 5`。"
+            "用法：&code create CODE 幣別 數量 ```條件 times=每人次數```，例如 "
+            "`&code create WELCOME100 coin 100 ```coin<100000 times=3````。"
         )
 
     code = match.group("code").upper()
@@ -136,14 +141,10 @@ def parse_code_add_arguments(arguments: str) -> RedeemCodeDefinition:
     if amount < 1 or amount > MAX_REDEEM_AMOUNT:
         raise ValueError(f"發放數量必須介於 1 到 {MAX_REDEEM_AMOUNT:,}。")
 
-    raw_condition = match.group("condition")
-    condition = parse_condition(raw_condition) if raw_condition is not None else None
-    raw_max_redemptions = match.group("max_redemptions")
-    max_redemptions = 1 if raw_max_redemptions is None else int(raw_max_redemptions)
-    if max_redemptions == 0 or max_redemptions < -1 or max_redemptions > MAX_REDEEM_COUNT:
-        raise ValueError(
-            f"可兌換次數只能是 -1（不限次數）或 1 到 {MAX_REDEEM_COUNT:,}。"
-        )
+    condition, max_redemptions = parse_condition_block(
+        match.group("condition"),
+        match.group("max_redemptions"),
+    )
     return RedeemCodeDefinition(code, currency, amount, condition, max_redemptions)
 
 
@@ -191,6 +192,31 @@ def parse_condition(value: str) -> RedeemCondition:
     if operator == "=":
         operator = "=="
     return RedeemCondition(field, operator, value)
+
+
+def parse_condition_block(
+    raw_condition: str | None,
+    legacy_max_redemptions: str | None = None,
+) -> tuple[RedeemCondition | None, int]:
+    """Parse an optional account condition and trailing per-user ``times=``."""
+    condition_text = raw_condition.strip() if raw_condition is not None else ""
+    times_match = TIMES_PATTERN.search(condition_text) if condition_text else None
+    if times_match is not None:
+        max_redemptions = int(times_match.group("value"))
+        condition_text = condition_text[: times_match.start()].strip()
+        if legacy_max_redemptions is not None:
+            raise ValueError("每人次數請放在條件區塊最後的 `times=數字`，不要重複設定。")
+    elif legacy_max_redemptions is not None:
+        max_redemptions = int(legacy_max_redemptions)
+    else:
+        max_redemptions = 1
+
+    if max_redemptions == 0 or max_redemptions < -1 or max_redemptions > MAX_REDEEM_COUNT:
+        raise ValueError(
+            f"每人次數只能是 -1（不限次數）或 1 到 {MAX_REDEEM_COUNT:,}。"
+        )
+    condition = parse_condition(condition_text) if condition_text else None
+    return condition, max_redemptions
 
 
 def currency_label(currency: str) -> str:
