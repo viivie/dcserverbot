@@ -18,7 +18,6 @@ from commands.entertainment import stop_active_registration
 from commands.redeem import (
     currency_label as redeem_currency_label,
     parse_code_add_arguments,
-    parse_redeem_code,
 )
 from .cleanup import DeleteConfirmView
 from .economy import money_log_view
@@ -70,10 +69,6 @@ COMMAND_INFO = {
     "give": (
         "直接發放芙帽幣、水晶或神恩給指定使用者，也可發給所有已建立經濟帳戶的使用者。",
         "&give 使用者ID 貨幣種類 數量（全部：&give all 貨幣種類 數量）",
-    ),
-    "redeem": (
-        "使用兌換碼領取貨幣；同一使用者每個兌換碼只能兌換一次。",
-        "&redeem CODE",
     ),
     "code-add": (
         "新增兌換碼，可設定帳戶條件與總可兌換次數。",
@@ -147,8 +142,6 @@ def _canonical_command(command: str) -> str:
         return "code-add"
     if command in {"codes", "codelist", "code-listing"}:
         return "code-list"
-    if command in {"redeem-code", "redeemcode"}:
-        return "redeem"
     return command
 
 
@@ -185,9 +178,9 @@ def _parse_prefix(content: str) -> tuple[str, str, bool, bool] | None:
 
 def _help_text(store: Any, user_id: str, is_owner: bool) -> str:
     if is_owner:
-        commands = ["help", "say", "button", "react", "snipe", "delete", "give", "redeem", "code-add", "code-list", "give_role", "nickname", "mute", "create-bet", "ban-bet", "start-bet", "stop-bet", "resolve-bet", "log", "id", "response", "sql", "grant", "revoke", "perms", "admin"]
+        commands = ["help", "say", "button", "react", "snipe", "delete", "give", "code-add", "code-list", "give_role", "nickname", "mute", "create-bet", "ban-bet", "start-bet", "stop-bet", "resolve-bet", "log", "id", "response", "sql", "grant", "revoke", "perms", "admin"]
     else:
-        commands = ["help", "redeem"] + [
+        commands = ["help"] + [
             command for command in ("say", "button", "react", "snipe", "delete", "give", "code-add", "code-list", "give_role", "nickname", "mute", "create-bet", "ban-bet", "start-bet", "stop-bet", "resolve-bet", "log", "id", "response")
             if (
                 store.has_prefix_command(user_id, command)
@@ -214,8 +207,6 @@ def _has_permission(store: Any, user_id: str, command: str) -> bool:
         return True
     if command == "help":
         return bool(store.list_prefix_commands(user_id))
-    if command == "redeem":
-        return True
     if command in OWNER_ONLY_COMMANDS:
         return False
     if command == "log":
@@ -380,66 +371,6 @@ async def handle_admin_message(
     try:
         if command == "help":
             await message.author.send(_help_text(store, user_id, is_owner))
-            return True
-
-        if command == "redeem":
-            try:
-                code = parse_redeem_code(arguments)
-            except ValueError as error:
-                await message.channel.send(
-                    str(error),
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-                return True
-
-            result = await _run_in_thread(store.redeem_code, code, user_id)
-            status = result.get("status")
-            if status == "redeemed":
-                await message.channel.send(
-                    (
-                        f"✅ 兌換成功！獲得 **{int(result['amount']):,}** "
-                        f"{redeem_currency_label(result['currency'])}\n"
-                        f"目前餘額：**{int(result['balance']):,}** "
-                        f"{redeem_currency_label(result['currency'])}"
-                    ),
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-            elif status == "already_redeemed":
-                await message.channel.send(
-                    "你已經兌換過這個兌換碼。每個使用者每個兌換碼只能兌換一次。",
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-            elif status == "not_found":
-                await message.channel.send(
-                    "找不到這個兌換碼。",
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-            elif status == "disabled":
-                await message.channel.send(
-                    "這個兌換碼已停用。",
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-            elif status == "exhausted":
-                await message.channel.send(
-                    "這個兌換碼的可兌換次數已用完。",
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-            elif status == "condition_failed":
-                condition = _redeem_condition_text(result)
-                await message.channel.send(
-                    f"不符合兌換條件：`{condition}`（你目前的數值是 {int(result['current_value']):,}）。",
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-            elif status == "balance_overflow":
-                await message.channel.send(
-                    "兌換失敗：你的帳戶餘額已達上限，無法再發放。",
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
-            else:
-                await message.channel.send(
-                    "兌換碼資料無效，請通知管理員。",
-                    allowed_mentions=discord.AllowedMentions.none(),
-                )
             return True
 
         if command == "code-add":

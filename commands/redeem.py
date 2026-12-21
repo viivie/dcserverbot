@@ -114,7 +114,7 @@ def parse_code_add_arguments(arguments: str) -> RedeemCodeDefinition:
 def parse_redeem_code(arguments: str) -> str:
     code = arguments.strip().upper()
     if CODE_PATTERN.fullmatch(code) is None:
-        raise ValueError("兌換格式：&redeem CODE，CODE 必須是 3 到 64 個英文字母、數字、底線或連字號。")
+        raise ValueError("兌換格式：/兌換 code，code 必須是 3 到 64 個英文字母、數字、底線或連字號。")
     return code
 
 
