@@ -17,6 +17,7 @@ from commands.worship import next_streak, taipei_today
 ECONOMY_LOG_RETENTION_MS = 3 * 24 * 60 * 60 * 1000
 SQLITE_INTEGER_MAX = 9_223_372_036_854_775_807
 TAIPEI = timezone(timedelta(hours=8), name="UTC+8")
+LOW_WORSHIP_REWARD_LEVEL_MAX = 10
 LEGACY_COMBAT_TABLES = (
     "pvp_profiles",
     "pvp_artifacts",
@@ -429,21 +430,28 @@ class WorshipStore:
 
             worship_level = max(1, int(account.get("level", 1)))
             # The chance scales linearly from 9.5% at 1% tribute to 95% at
-            # 10% tribute.  At 10%, the successful reward is calibrated so
-            # that its expected value reaches the next level's crystal cost
-            # in roughly 20 daily worships.
+            # 10% tribute. Low levels keep the approachable 1-5 reward. At
+            # higher levels, the successful reward is calibrated so that its
+            # expected value reaches the next level's crystal cost in roughly
+            # 10 daily worships at 10% tribute.
             crystal_chance = tribute_percent * 0.095
             from commands.economy import crystal_cost_for_level
 
             target_level = min(worship_level + 1, 30)
             target_crystal_cost = crystal_cost_for_level(target_level)
-            successful_reward_average = max(
-                1,
-                math.ceil(target_crystal_cost / (20 * 0.95)),
-            )
-            reward_spread = int(round(successful_reward_average * 0.2))
-            crystal_reward_min = max(1, successful_reward_average - reward_spread)
-            crystal_reward_max = successful_reward_average + reward_spread
+            if worship_level <= LOW_WORSHIP_REWARD_LEVEL_MAX:
+                crystal_reward_min = 1
+                crystal_reward_max = 5
+                reward_days = None
+            else:
+                successful_reward_average = max(
+                    1,
+                    math.ceil(target_crystal_cost / (10 * 0.95)),
+                )
+                reward_spread = int(round(successful_reward_average * 0.2))
+                crystal_reward_min = max(1, successful_reward_average - reward_spread)
+                crystal_reward_max = successful_reward_average + reward_spread
+                reward_days = 10
             crystals_reward = (
                 random.randint(crystal_reward_min, crystal_reward_max)
                 if random.random() < min(1.0, crystal_chance)
@@ -498,6 +506,7 @@ class WorshipStore:
                 "worship_level": worship_level,
                 "crystal_target_level": target_level,
                 "crystal_target_cost": target_crystal_cost,
+                "crystal_reward_days": reward_days,
             }
 
     @staticmethod
