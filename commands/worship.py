@@ -100,11 +100,11 @@ def register_worship(tree: Any, discord: Any, app_commands: Any, context: Comman
 
     @tree.command(name="worship", description="向芙帽姐姐大人獻上誠摯的敬意")
     @app_commands.guild_only()
-    @app_commands.describe(tribute_percent="獻祭百分比，1 到 10，預設為 1")
-    async def worship(interaction: Any, tribute_percent: int = 1) -> None:
-        if not 1 <= tribute_percent <= 10:
+    @app_commands.describe(tribute_percent="獻祭百分比，0 到 10，預設為 0")
+    async def worship(interaction: Any, tribute_percent: int = 0) -> None:
+        if not 0 <= tribute_percent <= 10:
             await interaction.response.send_message(
-                "獻祭百分比必須介於 1 到 10。",
+                "獻祭百分比必須介於 0 到 10。",
                 ephemeral=True,
             )
             return
@@ -158,9 +158,17 @@ def register_worship(tree: Any, discord: Any, app_commands: Any, context: Comman
         embed.add_field(
             name="✨ 芙帽顯靈 ✨",
             value=(
-                f"芙帽降下了恩賜，獲得 **{receipt['crystals_reward']}** 水晶！"
+                f"芙帽降下了恩賜，獲得 **{receipt['crystals_reward']}** 水晶！\n"
+                f"獲取機率：**{receipt['crystal_chance'] * 100:.1f}%**\n"
+                f"Lv.{receipt['worship_level']} 獎勵範圍："
+                f"{receipt['crystal_reward_min']}–{receipt['crystal_reward_max']} 水晶"
                 if receipt["crystals_reward"]
-                else "芙帽未被你的奉獻吸引到，或許下次可以獻上更多"
+                else (
+                    "芙帽未被你的奉獻吸引到，或許下次可以獻上更多\n"
+                    f"獲取機率：**{receipt['crystal_chance'] * 100:.1f}%**\n"
+                    f"Lv.{receipt['worship_level']} 獎勵範圍："
+                    f"{receipt['crystal_reward_min']}–{receipt['crystal_reward_max']} 水晶"
+                )
             ),
             inline=True,
         )

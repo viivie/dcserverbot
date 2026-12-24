@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import math
 import random
 import sqlite3
 import threading
@@ -374,11 +375,11 @@ class WorshipStore:
         self,
         actor_id: str,
         display_name: str,
-        tribute_percent: int = 1,
+        tribute_percent: int = 0,
     ) -> dict[str, Any]:
         tribute_percent = int(tribute_percent)
-        if not 1 <= tribute_percent <= 10:
-            raise ValueError("獻祭百分比必須介於 1 到 10。")
+        if not 0 <= tribute_percent <= 10:
+            raise ValueError("獻祭百分比必須介於 0 到 10。")
 
         with self.lock, self._connect() as connection:
             row = connection.execute(
@@ -407,8 +408,12 @@ class WorshipStore:
 
             user_id = str(actor_id).removeprefix("discord:")
             balance = int(account["fumao_coins"])
-            tribute_amount = max(100, balance * tribute_percent // 100)
-            if balance < tribute_amount:
+            tribute_amount = (
+                max(100, balance * tribute_percent // 100)
+                if tribute_percent > 0
+                else 0
+            )
+            if tribute_amount and balance < tribute_amount:
                 total_row = connection.execute("SELECT value FROM metadata WHERE key = 'total'").fetchone()
                 return {
                     "displayName": display_name,
@@ -422,8 +427,28 @@ class WorshipStore:
                     "crystals_reward": 0,
                 }
 
-            crystal_chance = tribute_percent * 0.07
-            crystals_reward = random.randint(1, 5) if random.random() < min(1.0, crystal_chance) else 0
+            worship_level = max(1, int(account.get("level", 1)))
+            # The chance scales linearly from 9.5% at 1% tribute to 95% at
+            # 10% tribute.  At 10%, the successful reward is calibrated so
+            # that its expected value reaches the next level's crystal cost
+            # in roughly 20 daily worships.
+            crystal_chance = tribute_percent * 0.095
+            from commands.economy import crystal_cost_for_level
+
+            target_level = min(worship_level + 1, 30)
+            target_crystal_cost = crystal_cost_for_level(target_level)
+            successful_reward_average = max(
+                1,
+                math.ceil(target_crystal_cost / (20 * 0.95)),
+            )
+            reward_spread = int(round(successful_reward_average * 0.2))
+            crystal_reward_min = max(1, successful_reward_average - reward_spread)
+            crystal_reward_max = successful_reward_average + reward_spread
+            crystals_reward = (
+                random.randint(crystal_reward_min, crystal_reward_max)
+                if random.random() < min(1.0, crystal_chance)
+                else 0
+            )
             connection.execute(
                 """
                 INSERT INTO actors(actor_id, streak, last_date) VALUES (?, ?, ?)
@@ -467,6 +492,12 @@ class WorshipStore:
                 "tribute_percent": tribute_percent,
                 "tribute_amount": tribute_amount,
                 "crystals_reward": crystals_reward,
+                "crystal_chance": crystal_chance,
+                "crystal_reward_min": crystal_reward_min,
+                "crystal_reward_max": crystal_reward_max,
+                "worship_level": worship_level,
+                "crystal_target_level": target_level,
+                "crystal_target_cost": target_crystal_cost,
             }
 
     @staticmethod
