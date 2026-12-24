@@ -41,7 +41,7 @@ USER_MENTION_PATTERN = re.compile(r"^<@!?(\d{17,20})>$")
 ROLE_MENTION_PATTERN = re.compile(r"^<@&(\d{17,20})>$")
 BUTTON_PATTERN = re.compile(r"^\s*(\d+)\s+(\d+)\s*$", re.IGNORECASE)
 GIVE_FORCE_WORDS = frozenset({"force", "forced", "強制", "直接"})
-PERMISSION_COMMANDS = frozenset({"say", "button", "snipe", "react", "delete", "give", "give_role", "id", "response", "create-bet", "ban-bet", "start-bet", "stop-bet", "resolve-bet", "log", "nickname", "mute", "code", "code-add", "code-list", "code-delete", "code-users"})
+PERMISSION_COMMANDS = frozenset({"say", "button", "snipe", "react", "delete", "give", "give_role", "id", "response", "create-bet", "ban-bet", "start-bet", "stop-bet", "resolve-bet", "log", "nickname", "mute", "code", "code-add", "code-list", "code-delete", "code-users", "worship-reset"})
 OWNER_ONLY_COMMANDS = frozenset({"admin", "grant", "revoke", "perms", "sql"})
 SNIPE_ALIASES = frozenset({"snipe", "deleted"})
 MONEY_LOG_ALIASES = frozenset({"log", "money-log", "moneylog"})
@@ -126,6 +126,10 @@ COMMAND_INFO = {
         "在指定時間範圍暫時禁言一位或多位伺服器成員。",
         "&mute @使用者,@使用者 開始時間-結束時間（例如：20:00-21:00 或 20:00:21:00）",
     ),
+    "worship-reset": (
+        "清除指定使用者今天的膜拜狀態，讓他可以再次使用 /worship。",
+        "&worship-reset 使用者ID（或 @使用者）",
+    ),
     "id": ("取得被提及的使用者或身分組 ID。", "&id @使用者或 @身分組"),
     "response": ("回覆目前頻道中的指定訊息。", "&response 訊息ID 回覆內容"),
     "sql": ("查詢或操作機器人的 SQLite 資料庫（原始管理員限定，預設私訊回傳）。", "&sql SQL語法（公開：&^sql SQL語法）"),
@@ -158,6 +162,8 @@ def _canonical_command(command: str) -> str:
         return "code-users"
     if command in {"code-remove", "code-del"}:
         return "code-delete"
+    if command in {"worship-reset", "reset-worship", "clear-worship"}:
+        return "worship-reset"
     return command
 
 
@@ -194,10 +200,10 @@ def _parse_prefix(content: str) -> tuple[str, str, bool, bool] | None:
 
 def _help_text(store: Any, user_id: str, is_owner: bool) -> str:
     if is_owner:
-        commands = ["help", "say", "button", "react", "snipe", "delete", "give", "code", "give_role", "nickname", "mute", "create-bet", "ban-bet", "start-bet", "stop-bet", "resolve-bet", "log", "id", "response", "sql", "grant", "revoke", "perms", "admin"]
+        commands = ["help", "say", "button", "react", "snipe", "delete", "give", "code", "give_role", "nickname", "mute", "worship-reset", "create-bet", "ban-bet", "start-bet", "stop-bet", "resolve-bet", "log", "id", "response", "sql", "grant", "revoke", "perms", "admin"]
     else:
         commands = ["help"] + [
-            command for command in ("say", "button", "react", "snipe", "delete", "give", "code", "give_role", "nickname", "mute", "create-bet", "ban-bet", "start-bet", "stop-bet", "resolve-bet", "log", "id", "response")
+            command for command in ("say", "button", "react", "snipe", "delete", "give", "code", "give_role", "nickname", "mute", "worship-reset", "create-bet", "ban-bet", "start-bet", "stop-bet", "resolve-bet", "log", "id", "response")
             if (
                 store.has_prefix_command(user_id, command)
                 or command == "log"
@@ -230,6 +236,8 @@ def _has_permission(store: Any, user_id: str, command: str) -> bool:
         return bool(store.list_prefix_commands(user_id))
     if command in OWNER_ONLY_COMMANDS:
         return False
+    if command == "worship-reset":
+        return store.has_prefix_command(user_id, "worship-reset")
     if command in {"code", "code-add", "code-list", "code-delete", "code-users"}:
         return any(
             store.has_prefix_command(user_id, name)
@@ -406,6 +414,40 @@ async def handle_admin_message(
     try:
         if command == "help":
             await message.author.send(_help_text(store, user_id, is_owner))
+            return True
+
+        if command == "worship-reset":
+            argument = arguments.strip()
+            user_match = USER_MENTION_PATTERN.fullmatch(argument)
+            target_id = user_match.group(1) if user_match else argument
+            if not ID_PATTERN.fullmatch(target_id):
+                await message.channel.send(
+                    "用法：&worship-reset 使用者ID（或 @使用者）",
+                    allowed_mentions=discord.AllowedMentions.none(),
+                )
+                return True
+
+            result = await _run_in_thread(store.reset_worship_today, target_id)
+            if result["reset"]:
+                await message.channel.send(
+                    f"✅ 已清除 <@{target_id}> 今天的膜拜紀錄，現在可以再次使用 `/worship`。",
+                    allowed_mentions=discord.AllowedMentions(
+                        users=True,
+                        roles=False,
+                        everyone=False,
+                        replied_user=False,
+                    ),
+                )
+            else:
+                await message.channel.send(
+                    f"<@{target_id}> 今天還沒有膜拜紀錄，無需清除。",
+                    allowed_mentions=discord.AllowedMentions(
+                        users=True,
+                        roles=False,
+                        everyone=False,
+                        replied_user=False,
+                    ),
+                )
             return True
 
         if command == "code":
@@ -1662,7 +1704,7 @@ async def _handle_permission_command(
     if invalid:
         available_commands = (
             "say", "button", "react", "snipe", "delete", "give", "give_role",
-            "nickname", "mute", "create-bet", "ban-bet", "start-bet", "stop-bet",
+            "nickname", "mute", "worship-reset", "create-bet", "ban-bet", "start-bet", "stop-bet",
             "resolve-bet", "log", "id", "response", "code", "code-delete", "code-users",
         )
         await message.author.send(

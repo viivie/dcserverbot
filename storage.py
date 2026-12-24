@@ -12,7 +12,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
 
-from commands.worship import next_streak, taipei_today
+from commands.worship import next_streak, previous_date, taipei_today
 
 ECONOMY_LOG_RETENTION_MS = 3 * 24 * 60 * 60 * 1000
 SQLITE_INTEGER_MAX = 9_223_372_036_854_775_807
@@ -507,6 +507,41 @@ class WorshipStore:
                 "crystal_target_level": target_level,
                 "crystal_target_cost": target_crystal_cost,
                 "crystal_reward_days": reward_days,
+            }
+
+    def reset_worship_today(self, actor_id: str) -> dict[str, Any]:
+        """Clear today's worship claim while preserving the streak on retry."""
+        normalized_actor_id = str(actor_id).removeprefix("discord:")
+        storage_actor_id = f"discord:{normalized_actor_id}"
+        today = taipei_today()
+        with self.lock, self._connect() as connection:
+            row = connection.execute(
+                "SELECT streak, last_date FROM actors WHERE actor_id = ?",
+                (storage_actor_id,),
+            ).fetchone()
+            if row is None or row[1] != today:
+                return {
+                    "reset": False,
+                    "user_id": normalized_actor_id,
+                    "streak": int(row[0]) if row else 0,
+                    "reason": "not_worshipped_today",
+                }
+
+            old_streak = int(row[0])
+            restored_streak = max(0, old_streak - 1)
+            connection.execute(
+                """
+                UPDATE actors
+                SET streak = ?, last_date = ?
+                WHERE actor_id = ?
+                """,
+                (restored_streak, previous_date(today), storage_actor_id),
+            )
+            return {
+                "reset": True,
+                "user_id": normalized_actor_id,
+                "streak": restored_streak,
+                "reason": "reset",
             }
 
     @staticmethod
